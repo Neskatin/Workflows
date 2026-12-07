@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ApiSample/ApiSample.csproj" />
+    <Project Path="src/NugetSample/NugetSample.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/XUnitTestSample/XUnitTestSample.csproj" />
+  </Folder>
+</Solution>

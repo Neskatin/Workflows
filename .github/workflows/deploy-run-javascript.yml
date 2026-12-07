@@ -1,0 +1,324 @@
+# =============================================================================
+# Workflow: deploy-run-javascript.yml
+#
+# Purpose:
+#   Downloads a published JavaScript/script artifact from a previous build
+#   job and runs one or more JavaScript-based deployment, smoke-test, or
+#   verification commands from that artifact.
+#   No repository checkout is performed.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash)
+#
+# Features:
+#   - Downloads an artifact from a prior job of the same run
+#   - Sets up Node.js with a configurable version
+#   - Supports command runners from npm, pnpm, yarn, and bun
+#   - Runs arbitrary commands such as npx, pnpm dlx, yarn dlx, or bunx
+#   - Does not install project dependencies automatically
+#
+# Inputs:
+#   - artifactName
+#   - rootDirectory
+#   - nodeVersion
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - commands (newline-separated; each non-empty line runs as its own command)
+#   - environment
+#   - runsOn
+#
+# Outputs:
+#   - nodeVersion, packageManagerVersion, packageManagerName
+#
+# Usage:
+#   jobs:
+#     smoke:
+#       needs: build
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-javascript.yml@v2
+#       with:
+#         artifactName: 'load-tests'
+#         rootDirectory: '.'
+#         nodeVersion: '20.x'
+#         packageManager: 'npm'
+#         commands: |
+#           npx k6 run smoke.js --env BASE_URL=${{ vars.APP_URL }}
+# =============================================================================
+
+name: Deploy - Run JavaScript Command
+
+on:
+  workflow_call:
+    inputs:
+      # Artifact name to download (from a previous build job)
+      artifactName:
+        description: "Artifact name containing the JavaScript files or scripts"
+        type: string
+        default: "javascript"
+
+      # Directory inside the downloaded artifact where commands should run
+      rootDirectory:
+        description: "Directory inside the downloaded artifact"
+        type: string
+        default: "."
+
+      # Node.js version to install for the run job
+      nodeVersion:
+        description: "Node.js version"
+        type: string
+        default: "20.x"
+
+      # Package manager command runner to prepare.
+      # Supported values: pnpm, npm, yarn, bun
+      packageManager:
+        description: "Package manager command runner (pnpm | npm | yarn | bun)"
+        type: string
+        default: "npm"
+
+      # Commands to run from the downloaded artifact rootDirectory.
+      # One command per line; empty lines are ignored.
+      # Examples:
+      #   node smoke-test.mjs
+      #   npx k6 run smoke.js --env BASE_URL=https://example.com
+      #   pnpm dlx k6 run smoke.js --env BASE_URL=https://example.com
+      #   yarn dlx k6 run smoke.js --env BASE_URL=https://example.com
+      #   bunx k6 run smoke.js --env BASE_URL=https://example.com
+      commands:
+        description: "Newline-separated commands to run"
+        type: string
+        required: true
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    outputs:
+      nodeVersion:
+        description: "Resolved Node.js version"
+        value: ${{ jobs.job_run_javascript.outputs.nodeVersion }}
+      packageManagerVersion:
+        description: "Resolved package manager version"
+        value: ${{ jobs.job_run_javascript.outputs.packageManagerVersion }}
+      packageManagerName:
+        description: "Package manager name"
+        value: ${{ jobs.job_run_javascript.outputs.packageManagerName }}
+
+jobs:
+  job_run_javascript:
+    name: "JS: Run Command"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      ARTIFACT_DIR: ${{ github.workspace }}/artifact
+      PKG_MANAGER: ${{ inputs.packageManager }}
+
+    outputs:
+      nodeVersion: ${{ steps.nodeInfo.outputs.nodeVersion }}
+      packageManagerVersion: ${{ steps.nodeInfo.outputs.packageManagerVersion }}
+      packageManagerName: ${{ steps.nodeInfo.outputs.packageManagerName }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Download Script Artifact
+      # ------------------------------------------------------------
+      - name: "Download artifact: ${{ inputs.artifactName }}"
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ env.ARTIFACT_DIR }}
+
+      # ------------------------------------------------------------
+      # List Downloaded Artifact Contents
+      # ------------------------------------------------------------
+      - name: List downloaded artifact contents
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded Artifact Contents"
+          echo "=============================================================================="
+          ls -lhR "$ARTIFACT_DIR"
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Validate Inputs and Artifact Working Directory
+      # ------------------------------------------------------------
+      - name: Validate inputs
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifactName }}
+          ROOT_DIR: ${{ inputs.rootDirectory }}
+          NODE_VERSION: ${{ inputs.nodeVersion }}
+          COMMANDS: ${{ inputs.commands }}
+        run: |
+          set -euo pipefail
+
+          error=0
+          RUN_DIR="$ARTIFACT_DIR/$ROOT_DIR"
+          COMMAND_COUNT=$(printf '%s\n' "$COMMANDS" | grep -c '[^[:space:]]' || true)
+
+          case "$ROOT_DIR" in
+            /*)
+              echo "::error::rootDirectory must be relative to the downloaded artifact: $ROOT_DIR"
+              error=1
+              ;;
+          esac
+
+          case "$PKG_MANAGER" in
+            pnpm|npm|yarn|bun) ;;
+            *)
+              echo "::error::Unsupported package manager: $PKG_MANAGER. Supported values: pnpm, npm, yarn, bun."
+              error=1
+              ;;
+          esac
+
+          if [ "$COMMAND_COUNT" -eq 0 ]; then
+            echo "::error::At least one command is required."
+            error=1
+          fi
+
+          if [ ! -d "$RUN_DIR" ]; then
+            echo "::error::Artifact working directory does not exist: $RUN_DIR"
+            error=1
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
+
+          echo "Artifact name:      $ARTIFACT_NAME"
+          echo "Artifact directory: $ARTIFACT_DIR"
+          echo "Run directory:      $RUN_DIR"
+          echo "Node.js version:    $NODE_VERSION"
+          echo "Package manager:    $PKG_MANAGER"
+          echo "Command count:      $COMMAND_COUNT"
+
+          echo "RUN_WORKING_DIRECTORY=$RUN_DIR" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # ------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.nodeVersion }}
+          package-manager-cache: false
+
+      # ------------------------------------------------------------
+      # Setup Package Manager Command Runner
+      # Prepares the selected command runner only. Project
+      # dependencies are not installed by this workflow.
+      # ------------------------------------------------------------
+      - name: Setup package manager command runner
+        run: |
+          set -euo pipefail
+
+          ensure_corepack() {
+            if ! command -v corepack >/dev/null 2>&1; then
+              echo "corepack not bundled with this Node.js - installing it globally"
+              npm install -g corepack
+            fi
+            corepack enable
+          }
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              ensure_corepack
+              corepack prepare pnpm@latest --activate
+              pnpm --version
+              ;;
+            npm)
+              echo "npm and npx are bundled with Node.js - verifying installation"
+              npm --version
+              npx --version
+              ;;
+            yarn)
+              ensure_corepack
+              corepack prepare yarn@stable --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+
+              echo "$BUN_INSTALL/bin" >> "$GITHUB_PATH"
+
+              bun --version
+              bunx --version
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Publish Resolved Node.js and Package Manager Versions
+      # ------------------------------------------------------------
+      - name: Publish Node.js and package manager versions
+        id: nodeInfo
+        working-directory: ${{ env.RUN_WORKING_DIRECTORY }}
+        run: |
+          set -euo pipefail
+
+          NODE_VERSION=$(node --version)
+
+          case "$PKG_MANAGER" in
+            pnpm) PM_VERSION=$(pnpm --version) ;;
+            npm)  PM_VERSION=$(npm --version) ;;
+            yarn) PM_VERSION=$(yarn --version) ;;
+            bun)  PM_VERSION=$(bun --version) ;;
+          esac
+
+          echo "Resolved Node.js version:      $NODE_VERSION"
+          echo "Resolved $PKG_MANAGER version: $PM_VERSION"
+
+          {
+            echo "nodeVersion=$NODE_VERSION"
+            echo "packageManagerVersion=$PM_VERSION"
+            echo "packageManagerName=$PKG_MANAGER"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Run JavaScript Commands
+      # Each non-empty line of `commands` runs in its own bash
+      # process and in its own log group.
+      # ------------------------------------------------------------
+      - name: Run JavaScript commands
+        working-directory: ${{ env.RUN_WORKING_DIRECTORY }}
+        env:
+          COMMANDS: ${{ inputs.commands }}
+        run: |
+          set -euo pipefail
+
+          index=0
+          while IFS= read -r RUN_COMMAND || [ -n "$RUN_COMMAND" ]; do
+            if [ -z "${RUN_COMMAND//[[:space:]]/}" ]; then
+              continue
+            fi
+            index=$((index + 1))
+
+            echo "::group::Command $index: $RUN_COMMAND"
+            echo "=============================================================================="
+            echo "Running JavaScript command"
+            echo "=============================================================================="
+            echo "$RUN_COMMAND"
+            echo "=============================================================================="
+
+            bash -euo pipefail -c "$RUN_COMMAND" </dev/null
+
+            echo ""
+            echo "=============================================================================="
+            echo "Command completed successfully"
+            echo "=============================================================================="
+            echo "::endgroup::"
+          done <<< "$COMMANDS"

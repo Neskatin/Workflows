@@ -1,0 +1,454 @@
+# =============================================================================
+# Workflow: deploy-run-efbundle.yml
+#
+# Purpose:
+#   Downloads a published EF Core migration bundle artifact from a previous
+#   build job and executes it against a database.
+#   No repository checkout is performed.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash; sqlcmd / psql / mysql for capture)
+#
+# Features:
+#   - Downloads an efbundle artifact from a prior job of the same run
+#   - Auto-detects a single bundle executable or runs a configured path
+#   - Optionally signs in to Azure (azure/login, OIDC) before capture and
+#     migration so identity-aware connection strings can resolve credentials
+#   - Captures the current (pre-migration) EF Core migration as job output
+#   - Passes the full connection string to the bundle unchanged
+#
+# Notes:
+#   - Azure login uses OpenID Connect. The calling job must grant
+#     `id-token: write` (and `contents: read`) when azureClientId is set.
+#
+# Inputs:
+#   - artifactName
+#   - bundlePath
+#   - targetMigration
+#   - additionalArguments
+#   - databaseProvider
+#   - azureClientId / azureTenantId / azureSubscriptionId
+#   - environment
+#   - runsOn
+#
+# Secrets:
+#   - connectionString (required)
+#
+# Outputs:
+#   - currentMigration — Migration id before the bundle ran ('0' when none)
+#
+# Usage:
+#   jobs:
+#     migrate:
+#       needs: build
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-efbundle.yml@v2
+#       with:
+#         artifactName: 'efbundle_ci'
+#         environment: 'production'
+#       secrets:
+#         connectionString: ${{ secrets.DATABASE_CONNECTION_STRING }}
+# =============================================================================
+
+name: Deploy - Run EF Core Migration Bundle
+
+on:
+  workflow_call:
+    inputs:
+      # Artifact name to download (from a previous build job)
+      artifactName:
+        description: "Artifact name containing the EF Core migration bundle"
+        type: string
+        default: "efbundle"
+
+      # Path to the bundle executable inside the downloaded artifact.
+      # Leave empty to auto-detect a single executable file.
+      bundlePath:
+        description: "Bundle path inside the artifact"
+        type: string
+        default: ""
+
+      # Optional EF Core migration target passed as the bundle's positional migration argument.
+      # Leave empty to migrate to the latest migration. Set to a migration id/name, or '0' to
+      # roll back all migrations supported by the bundle.
+      targetMigration:
+        description: "Target EF Core migration"
+        type: string
+        default: ""
+
+      # Additional arguments passed to the EF Core bundle.
+      # Examples: '--verbose', '--prefix-output --no-color'
+      additionalArguments:
+        description: "Additional EF Core bundle arguments"
+        type: string
+        default: ""
+
+      # Database provider used when reading the current EF Core migration.
+      # Supported values: sqlserver, postgres, mysql.
+      databaseProvider:
+        description: "Database provider for current migration capture"
+        type: string
+        default: "sqlserver"
+
+      # Optional Azure login (OIDC / federated credentials).
+      # When azureClientId is set, azure/login runs before capture and migration so
+      # identity-aware connection strings can resolve credentials from the Azure CLI.
+      # Leave empty for normal connection strings that do not need Azure CLI auth.
+      azureClientId:
+        description: "Azure client (app) id for azure/login (optional)"
+        type: string
+        default: ""
+      azureTenantId:
+        description: "Azure tenant id for azure/login"
+        type: string
+        default: ""
+      azureSubscriptionId:
+        description: "Azure subscription id for azure/login"
+        type: string
+        default: ""
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Full connection string passed to the EF Core bundle.
+      # Provider-specific authentication, including identity-based auth, belongs in this string.
+      connectionString:
+        description: "Database connection string"
+        required: true
+
+    outputs:
+      currentMigration:
+        description: "EF Core migration id before the bundle ran ('0' when none)"
+        value: ${{ jobs.job_run_efbundle.outputs.currentMigration }}
+
+jobs:
+  job_run_efbundle:
+    name: "EF Core: Run Migration Bundle"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      ARTIFACT_DIR: ${{ github.workspace }}/artifact
+
+    outputs:
+      currentMigration: ${{ steps.migrationState.outputs.efBundleCurrentMigration }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Download EF Core Migration Bundle Artifact
+      # ------------------------------------------------------------
+      - name: "Download artifact: ${{ inputs.artifactName }}"
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ env.ARTIFACT_DIR }}
+
+      # ------------------------------------------------------------
+      # List Downloaded Artifact Contents
+      # ------------------------------------------------------------
+      - name: List downloaded artifact contents
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded EF Core Migration Bundle Artifact"
+          echo "=============================================================================="
+          ls -lhR "$ARTIFACT_DIR"
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Validate Inputs and Resolve Bundle Path
+      # ------------------------------------------------------------
+      - name: Validate inputs and resolve bundle
+        env:
+          ARTIFACT_NAME: ${{ inputs.artifactName }}
+          BUNDLE_PATH: ${{ inputs.bundlePath }}
+          CONNECTION_STRING: ${{ secrets.connectionString }}
+          AZURE_CLIENT_ID: ${{ inputs.azureClientId }}
+          AZURE_TENANT_ID: ${{ inputs.azureTenantId }}
+          AZURE_SUBSCRIPTION_ID: ${{ inputs.azureSubscriptionId }}
+        run: |
+          set -euo pipefail
+
+          error=0
+          RESOLVED_BUNDLE_PATH=""
+
+          if [ -z "$CONNECTION_STRING" ]; then
+            echo "::error::connectionString secret is required."
+            error=1
+          fi
+
+          if [ -n "$AZURE_CLIENT_ID" ]; then
+            if [ -z "$AZURE_TENANT_ID" ] || [ -z "$AZURE_SUBSCRIPTION_ID" ]; then
+              echo "::error::azureTenantId and azureSubscriptionId are required when azureClientId is set."
+              error=1
+            fi
+          fi
+
+          if [ -n "$BUNDLE_PATH" ]; then
+            case "$BUNDLE_PATH" in
+              /*)
+                echo "::error::bundlePath must be relative to the downloaded artifact: $BUNDLE_PATH"
+                error=1
+                ;;
+            esac
+
+            RESOLVED_BUNDLE_PATH="$ARTIFACT_DIR/$BUNDLE_PATH"
+
+            if [ ! -f "$RESOLVED_BUNDLE_PATH" ]; then
+              echo "::error::Configured EF Core migration bundle was not found: $RESOLVED_BUNDLE_PATH"
+              error=1
+            fi
+          else
+            mapfile -t BUNDLE_CANDIDATES < <(find "$ARTIFACT_DIR" -type f ! -name '*.pdb' ! -name '*.json' ! -name '*.xml' ! -name '*.txt' | sort)
+
+            if [ "${#BUNDLE_CANDIDATES[@]}" -eq 0 ]; then
+              echo "::error::No EF Core migration bundle file was found in: $ARTIFACT_DIR"
+              error=1
+            elif [ "${#BUNDLE_CANDIDATES[@]}" -gt 1 ]; then
+              echo "::error::Multiple bundle candidates were found. Set bundlePath to choose one:"
+              printf '  %s\n' "${BUNDLE_CANDIDATES[@]}"
+              error=1
+            else
+              RESOLVED_BUNDLE_PATH="${BUNDLE_CANDIDATES[0]}"
+            fi
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
+
+          chmod +x "$RESOLVED_BUNDLE_PATH"
+
+          echo "Artifact name:      $ARTIFACT_NAME"
+          echo "Artifact directory: $ARTIFACT_DIR"
+          echo "Bundle path:        $RESOLVED_BUNDLE_PATH"
+          echo "Azure login:        ${AZURE_CLIENT_ID:-<none>}"
+
+          echo "EF_BUNDLE_PATH=$RESOLVED_BUNDLE_PATH" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Azure Login (optional, OIDC)
+      # ------------------------------------------------------------
+      - name: Azure login
+        if: ${{ inputs.azureClientId != '' }}
+        uses: azure/login@v3
+        with:
+          client-id: ${{ inputs.azureClientId }}
+          tenant-id: ${{ inputs.azureTenantId }}
+          subscription-id: ${{ inputs.azureSubscriptionId }}
+
+      # ------------------------------------------------------------
+      # Capture Current EF Core Migration
+      # ------------------------------------------------------------
+      - name: Capture current EF Core migration
+        id: migrationState
+        env:
+          CONNECTION_STRING: ${{ secrets.connectionString }}
+          DATABASE_PROVIDER: ${{ inputs.databaseProvider }}
+        run: |
+          set -euo pipefail
+
+          get_connection_value() {
+            local requested_key="$1"
+            local part key value normalized_key normalized_requested_key
+
+            normalized_requested_key="$(printf '%s' "$requested_key" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+
+            IFS=';' read -ra parts <<< "$CONNECTION_STRING"
+            for part in "${parts[@]}"; do
+              key="${part%%=*}"
+              value="${part#*=}"
+              normalized_key="$(printf '%s' "$key" | tr '[:upper:]' '[:lower:]' | tr -d ' ')"
+
+              if [ "$normalized_key" = "$normalized_requested_key" ]; then
+                printf '%s' "$value"
+                return 0
+              fi
+            done
+
+            return 1
+          }
+
+          get_first_connection_value() {
+            local key value
+
+            for key in "$@"; do
+              if value="$(get_connection_value "$key")"; then
+                printf '%s' "$value"
+                return 0
+              fi
+            done
+
+            return 1
+          }
+
+          read_sqlserver_current_migration() {
+            if ! command -v sqlcmd >/dev/null 2>&1; then
+              echo "::error::sqlcmd is required to capture SQL Server migrations." >&2
+              exit 1
+            fi
+
+            local server database username password query
+            server="$(get_first_connection_value 'Server' 'Data Source' 'Address' 'Addr' 'Network Address' || true)"
+            database="$(get_first_connection_value 'Database' 'Initial Catalog' || true)"
+            username="$(get_first_connection_value 'User ID' 'UID' 'User' || true)"
+            password="$(get_first_connection_value 'Password' 'PWD' || true)"
+
+            if [ -z "$server" ] || [ -z "$database" ]; then
+              echo "::error::SQL Server capture requires Server/Data Source and Database/Initial Catalog in connectionString." >&2
+              exit 1
+            fi
+
+            if [ -n "$password" ]; then
+              echo "::add-mask::$password"
+            fi
+
+            query="SET NOCOUNT ON; SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
+
+            if [ -n "$username" ]; then
+              sqlcmd -b -r 1 -h -1 -W -C -S "$server" -d "$database" -U "$username" -P "$password" -Q "$query"
+            else
+              sqlcmd -b -r 1 -h -1 -W -C -S "$server" -d "$database" -Q "$query"
+            fi
+          }
+
+          read_postgres_current_migration() {
+            if ! command -v psql >/dev/null 2>&1; then
+              echo "::error::psql is required to capture PostgreSQL migrations." >&2
+              exit 1
+            fi
+
+            local host port database username password query
+            query="select \"MigrationId\" from \"__EFMigrationsHistory\" order by \"MigrationId\" desc limit 1;"
+            host="$(get_first_connection_value 'Host' 'Server' 'Data Source' || true)"
+            port="$(get_first_connection_value 'Port' || true)"
+            database="$(get_first_connection_value 'Database' 'Initial Catalog' || true)"
+            username="$(get_first_connection_value 'Username' 'User ID' 'UID' 'User' || true)"
+            password="$(get_first_connection_value 'Password' 'PWD' || true)"
+
+            if [ -n "$password" ]; then
+              echo "::add-mask::$password"
+            fi
+
+            if [ -n "$host" ] && [ -n "$database" ]; then
+              psql_args=(-tA --host="$host" --dbname="$database" -c "$query")
+              if [ -n "$port" ]; then
+                psql_args+=(--port="$port")
+              fi
+              if [ -n "$username" ]; then
+                psql_args+=(--username="$username")
+              fi
+
+              PGPASSWORD="$password" psql "${psql_args[@]}"
+            else
+              psql "$CONNECTION_STRING" -tA -c "$query"
+            fi
+          }
+
+          read_mysql_current_migration() {
+            if ! command -v mysql >/dev/null 2>&1; then
+              echo "::error::mysql is required to capture MySQL migrations." >&2
+              exit 1
+            fi
+
+            local host port database username password query
+            host="$(get_first_connection_value 'Server' 'Host' 'Data Source' || true)"
+            port="$(get_first_connection_value 'Port' || true)"
+            database="$(get_first_connection_value 'Database' 'Initial Catalog' || true)"
+            username="$(get_first_connection_value 'User ID' 'UID' 'User' 'Username' || true)"
+            password="$(get_first_connection_value 'Password' 'PWD' || true)"
+
+            if [ -z "$host" ] || [ -z "$database" ]; then
+              echo "::error::MySQL capture requires Server/Host and Database in connectionString." >&2
+              exit 1
+            fi
+
+            query="select \`MigrationId\` from \`__EFMigrationsHistory\` order by \`MigrationId\` desc limit 1;"
+
+            mysql_args=(--batch --skip-column-names --host="$host" --database="$database" --execute="$query")
+            if [ -n "$port" ]; then
+              mysql_args+=(--port="$port")
+            fi
+            if [ -n "$username" ]; then
+              mysql_args+=(--user="$username")
+            fi
+
+            # Pass the password via environment instead of the command line
+            MYSQL_PWD="$password" mysql "${mysql_args[@]}"
+          }
+
+          OUTPUT_FILE="$RUNNER_TEMP/efbundle-current-migration.txt"
+
+          case "$DATABASE_PROVIDER" in
+            sqlserver)
+              read_sqlserver_current_migration > "$OUTPUT_FILE"
+              ;;
+            postgres)
+              read_postgres_current_migration > "$OUTPUT_FILE"
+              ;;
+            mysql)
+              read_mysql_current_migration > "$OUTPUT_FILE"
+              ;;
+            *)
+              echo "::error::Unsupported databaseProvider: $DATABASE_PROVIDER. Supported values: sqlserver, postgres, mysql."
+              exit 1
+              ;;
+          esac
+
+          CURRENT_MIGRATION="$(awk 'NF { line=$0 } END { print line }' "$OUTPUT_FILE" | tr -d '\r\n')"
+
+          if [ -z "$CURRENT_MIGRATION" ]; then
+            CURRENT_MIGRATION="0"
+          fi
+
+          echo "Current EF Core migration: $CURRENT_MIGRATION"
+          echo "efBundleCurrentMigration=$CURRENT_MIGRATION" >> "$GITHUB_OUTPUT"
+          echo "EF_BUNDLE_CURRENT_MIGRATION=$CURRENT_MIGRATION" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Run EF Core Migration Bundle
+      # ------------------------------------------------------------
+      - name: Run EF Core migration bundle
+        env:
+          CONNECTION_STRING: ${{ secrets.connectionString }}
+          TARGET_MIGRATION: ${{ inputs.targetMigration }}
+          ADDITIONAL_ARGUMENTS: ${{ inputs.additionalArguments }}
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Running EF Core migration bundle"
+          echo "=============================================================================="
+          echo "Bundle:            $EF_BUNDLE_PATH"
+          echo "Current migration: $EF_BUNDLE_CURRENT_MIGRATION"
+          echo "Target migration:  ${TARGET_MIGRATION:-<latest>}"
+          echo "Additional args:   ${ADDITIONAL_ARGUMENTS:-<none>}"
+          echo "=============================================================================="
+
+          # shellcheck disable=SC2086 # additional arguments are intentionally word-split
+          if [ -n "$TARGET_MIGRATION" ]; then
+            "$EF_BUNDLE_PATH" "$TARGET_MIGRATION" --connection "$CONNECTION_STRING" $ADDITIONAL_ARGUMENTS
+          else
+            "$EF_BUNDLE_PATH" --connection "$CONNECTION_STRING" $ADDITIONAL_ARGUMENTS
+          fi
+
+          echo ""
+          echo "=============================================================================="
+          echo "EF Core migration bundle completed successfully"
+          echo "=============================================================================="

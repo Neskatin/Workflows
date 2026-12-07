@@ -1,0 +1,372 @@
+# =============================================================================
+# Workflow: publish-npm-github.yml
+#
+# Purpose:
+#   Publishes npm packages to the GitHub Packages npm registry.
+#   Downloads tarball artifacts from a previous build job and pushes them
+#   to https://npm.pkg.github.com using the selected package manager.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, curl, tar)
+#
+# Features:
+#   - Downloads npm package artifacts from a prior job of the same run
+#   - Validates that every package is scoped to the GitHub Packages owner
+#   - Publishes npm tarballs to GitHub Packages
+#   - Supports multiple package managers: pnpm, npm, yarn, bun
+#   - Exposes resolved Node.js and package manager versions as outputs
+#   - Optional GitHub environment for approvals and deployment history
+#
+# Notes:
+#   - GitHub Packages requires scoped package names whose scope is the
+#     owner, e.g. '@my-owner/my-lib'. Use `packageName` on the npm publish
+#     target in build-javascript.yml to set it.
+#   - Yarn (berry) cannot publish a prebuilt tarball, so yarn uses npm to publish.
+#   - The calling job must grant `packages: write` and `contents: read`.
+#
+# Inputs:
+#   - artifactName
+#   - scope
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - nodeVersion
+#   - environment
+#   - runsOn
+#
+# Secrets:
+#   - token (optional) — token with write:packages. Defaults to GITHUB_TOKEN.
+#
+# Outputs:
+#   - nodeVersion, packageManagerVersion, packageManagerName
+#
+# Usage:
+#   jobs:
+#     publish_npm:
+#       needs: build
+#       permissions:
+#         contents: read
+#         packages: write
+#       uses: Neskatin/Workflows/.github/workflows/publish-npm-github.yml@v2
+#       with:
+#         artifactName: 'npm-packages_ci'
+#         packageManager: 'pnpm'
+#         nodeVersion: '20.x'
+# =============================================================================
+
+name: Publish - npm to GitHub Packages
+
+on:
+  workflow_call:
+    inputs:
+      # Artifact name to download (from a previous build job)
+      artifactName:
+        description: "Artifact name containing npm packages"
+        type: string
+        default: "npm-packages"
+
+      # npm package scope (e.g. @my-owner). Empty uses @<repository owner>.
+      scope:
+        description: "npm package scope (defaults to @<repository owner>)"
+        type: string
+        default: ""
+
+      # Package manager to use for publishing
+      # Supported values: pnpm, npm, yarn, bun
+      packageManager:
+        description: "Package manager: pnpm, npm, yarn, or bun"
+        type: string
+        default: "pnpm"
+
+      # Node.js version to install (this job has no repository checkout)
+      nodeVersion:
+        description: "Node.js version"
+        type: string
+        default: "20.x"
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Optional token with write:packages
+      token:
+        description: "Token for GitHub Packages (defaults to GITHUB_TOKEN)"
+        required: false
+
+    outputs:
+      nodeVersion:
+        description: "Resolved Node.js version"
+        value: ${{ jobs.job_publish_npm.outputs.nodeVersion }}
+      packageManagerVersion:
+        description: "Resolved package manager version"
+        value: ${{ jobs.job_publish_npm.outputs.packageManagerVersion }}
+      packageManagerName:
+        description: "Resolved package manager name"
+        value: ${{ jobs.job_publish_npm.outputs.packageManagerName }}
+
+jobs:
+  job_publish_npm:
+    name: "NPM: Publish to GitHub Packages"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    permissions:
+      contents: read
+      packages: write
+
+    defaults:
+      run:
+        shell: bash
+
+    outputs:
+      nodeVersion: ${{ steps.nodeInfo.outputs.nodeVersion }}
+      packageManagerVersion: ${{ steps.nodeInfo.outputs.packageManagerVersion }}
+      packageManagerName: ${{ steps.nodeInfo.outputs.packageManagerName }}
+
+    env:
+      PACKAGES_DIR: ${{ github.workspace }}/packages
+      PKG_MANAGER: ${{ inputs.packageManager }}
+      REGISTRY_URL: "https://npm.pkg.github.com/"
+
+    steps:
+      # ------------------------------------------------------------
+      # Validate Inputs
+      # ------------------------------------------------------------
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+
+          case "$PKG_MANAGER" in
+            pnpm|npm|yarn|bun) echo "Package manager: $PKG_MANAGER" ;;
+            *)
+              echo "::error::Invalid packageManager '$PKG_MANAGER'. Supported values: pnpm, npm, yarn, bun."
+              exit 1
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Download npm Package Artifacts
+      # ------------------------------------------------------------
+      - name: Download npm packages
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ env.PACKAGES_DIR }}
+
+      # ------------------------------------------------------------
+      # List Downloaded Packages
+      # ------------------------------------------------------------
+      - name: List downloaded packages
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded npm Packages"
+          echo "=============================================================================="
+          find "$PACKAGES_DIR" -name "*.tgz" -type f | while read -r package; do
+            echo "Package: $(basename "$package")"
+            echo "  Size: $(du -h "$package" | cut -f1)"
+          done
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Validate Packages (count and scope)
+      # ------------------------------------------------------------
+      - name: Validate packages
+        env:
+          SCOPE_INPUT: ${{ inputs.scope }}
+        run: |
+          set -euo pipefail
+
+          PACKAGE_COUNT=$(find "$PACKAGES_DIR" -name "*.tgz" -type f | wc -l)
+
+          if [ "$PACKAGE_COUNT" -eq 0 ]; then
+            echo "::error::No npm packages found to publish"
+            exit 1
+          fi
+
+          SCOPE="${SCOPE_INPUT:-@$GITHUB_REPOSITORY_OWNER}"
+          SCOPE="@${SCOPE#@}"
+          SCOPE=$(echo "$SCOPE" | tr '[:upper:]' '[:lower:]')
+          echo "RESOLVED_SCOPE=$SCOPE" >> "$GITHUB_ENV"
+
+          error=0
+          while IFS= read -r package; do
+            name=$(tar -xOf "$package" package/package.json | jq -r '.name // ""')
+            if [[ "$name" != "$SCOPE/"* ]]; then
+              echo "::error::Package '$name' ($(basename "$package")) is not in scope $SCOPE. GitHub Packages requires the owner scope; set packageName (e.g. '$SCOPE/${name##*/}') on the npm publish target."
+              error=1
+            else
+              echo "Package '$name' is in scope $SCOPE"
+            fi
+          done < <(find "$PACKAGES_DIR" -name "*.tgz" -type f | sort)
+
+          [ "$error" -eq 0 ] || exit 1
+          echo "Found $PACKAGE_COUNT npm package(s) to publish"
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # ------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.nodeVersion }}
+          package-manager-cache: false
+
+      # ------------------------------------------------------------
+      # Setup Package Manager
+      # Installs and activates the selected package manager.
+      # ------------------------------------------------------------
+      - name: Setup package manager
+        run: |
+          set -euo pipefail
+
+          ensure_corepack() {
+            if ! command -v corepack >/dev/null 2>&1; then
+              npm install -g corepack
+            fi
+            corepack enable
+          }
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              ensure_corepack
+              corepack prepare pnpm@latest --activate
+              pnpm --version
+              ;;
+            npm)
+              echo "npm is bundled with Node.js — verifying installation"
+              npm --version
+              ;;
+            yarn)
+              ensure_corepack
+              corepack prepare yarn@stable --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+              echo "$BUN_INSTALL/bin" >> "$GITHUB_PATH"
+              bun --version
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Publish Resolved Node.js and Package Manager Versions as Outputs
+      # ------------------------------------------------------------
+      - name: Publish Node.js and package manager versions as outputs
+        id: nodeInfo
+        run: |
+          set -euo pipefail
+
+          NODE_VERSION=$(node --version)
+          PM_VERSION=$($PKG_MANAGER --version)
+
+          echo "Resolved Node.js version:         $NODE_VERSION"
+          echo "Resolved $PKG_MANAGER version:    $PM_VERSION"
+
+          {
+            echo "nodeVersion=$NODE_VERSION"
+            echo "packageManagerVersion=$PM_VERSION"
+            echo "packageManagerName=$PKG_MANAGER"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Generate .npmrc for GitHub Packages Authentication
+      # The token is referenced through NODE_AUTH_TOKEN and never
+      # written to disk.
+      # ------------------------------------------------------------
+      - name: Generate .npmrc for GitHub Packages
+        run: |
+          set -euo pipefail
+
+          NPMRC="$RUNNER_TEMP/.npmrc"
+          # shellcheck disable=SC2016 # the token placeholder is resolved by npm at runtime
+          printf '%s\n' \
+            "registry=${REGISTRY_URL}" \
+            "${RESOLVED_SCOPE}:registry=${REGISTRY_URL}" \
+            '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}' \
+            > "$NPMRC"
+
+          echo "NPM_CONFIG_USERCONFIG=$NPMRC" >> "$GITHUB_ENV"
+          cat "$NPMRC"
+
+      # ------------------------------------------------------------
+      # Publish Packages to GitHub Packages
+      # ------------------------------------------------------------
+      - name: Publish packages to GitHub Packages
+        working-directory: ${{ runner.temp }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.token || github.token }}
+        run: |
+          set -euo pipefail
+
+          echo "Publishing npm packages to GitHub Packages..."
+
+          while IFS= read -r package; do
+            PACKAGE_NAME=$(basename "$package")
+            echo ""
+            echo "Publishing: $PACKAGE_NAME"
+
+            case "$PKG_MANAGER" in
+              pnpm) pnpm publish "$package" --no-git-checks --registry "$REGISTRY_URL" ;;
+              bun)  NPM_CONFIG_TOKEN="$NODE_AUTH_TOKEN" bun publish "$package" --registry "$REGISTRY_URL" ;;
+              *)    npm publish "$package" --registry "$REGISTRY_URL" ;;
+            esac
+
+            echo "Successfully published: $PACKAGE_NAME"
+          done < <(find "$PACKAGES_DIR" -name "*.tgz" -type f | sort)
+
+          echo ""
+          echo "=============================================================================="
+          echo "Package publishing complete"
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Display Published Package Information
+      # ------------------------------------------------------------
+      - name: Display package information
+        run: |
+          set -euo pipefail
+
+          OWNER="${RESOLVED_SCOPE#@}"
+
+          echo ""
+          echo "=============================================================================="
+          echo "Published Packages"
+          echo "=============================================================================="
+          echo "View your packages on GitHub:"
+          echo "${GITHUB_SERVER_URL}/${OWNER}?tab=packages&repo_name=${GITHUB_REPOSITORY#*/}"
+          echo ""
+          echo "To consume these packages, add to your .npmrc:"
+          echo "${RESOLVED_SCOPE}:registry=${REGISTRY_URL}"
+          echo "//npm.pkg.github.com/:_authToken=\${NODE_AUTH_TOKEN}"
+          echo ""
+          echo "Then install:"
+
+          echo "## Published npm packages" >> "$GITHUB_STEP_SUMMARY"
+          find "$PACKAGES_DIR" -name "*.tgz" -type f | sort | while read -r package; do
+            PACKAGE_JSON=$(tar -xOf "$package" package/package.json 2>/dev/null || true)
+            if [ -z "$PACKAGE_JSON" ]; then
+              echo "::warning::Could not read package metadata from: $package"
+              continue
+            fi
+
+            NAME=$(jq -r '.name' <<<"$PACKAGE_JSON")
+            VERSION=$(jq -r '.version // ""' <<<"$PACKAGE_JSON")
+            REF="${NAME}${VERSION:+@$VERSION}"
+
+            echo "$PKG_MANAGER install $REF"
+            echo "- \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "=============================================================================="

@@ -1,0 +1,1119 @@
+# =============================================================================
+# Workflow: build-javascript.yml
+#
+# Purpose:
+#   Builds, lints, tests, and publishes JavaScript projects.
+#   Supports multiple package managers: pnpm, npm, yarn, bun.
+#   Authenticates GitHub Packages npm registries declared in .npmrc.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, jq, zip, docker for docker targets)
+#
+# Features:
+#   - Installs dependencies via package.json packageManager when present, otherwise the selected package manager
+#   - Runs linting, license validation, and translation checks
+#   - Runs unit tests and uploads JUnit/coverage results
+#   - Downloads and copies optional pre-build artifacts
+#   - Stamps the version into package.json, version.json, and HTML files
+#   - Publishes build artifacts with multiple publish modes (standard, zip, docker, npm)
+#   - Exposes resolved Node.js and package manager versions as outputs
+#
+# Inputs:
+#   - rootDirectory
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - lint
+#   - test
+#   - npmAuditEnabled / npmAuditMode / npmAuditFailBuild / npmAuditLevel
+#   - preBuildArtifacts (JSON list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
+#   - publishTargets (JSON list of { mode, outputPath?, packageName?, dockerfile?, imageName?, additionalFiles? })
+#   - publishArtifacts
+#   - version (JSON from build-version.yml `json` output; required when uploading artifacts)
+#   - artifactSuffix
+#   - runsOn
+#
+# Secrets:
+#   - packagesToken (optional) — token with read:packages for GitHub Packages
+#     owned by other accounts. Defaults to the workflow GITHUB_TOKEN.
+#
+# Outputs:
+#   - nodeVersion, packageManagerVersion, packageManagerName
+#
+# Artifacts (when publishArtifacts is true):
+#   - spa${artifactSuffix}, zip${artifactSuffix}, npm-packages${artifactSuffix},
+#     docker${artifactSuffix}, test-results${artifactSuffix}
+#
+# Usage:
+#   jobs:
+#     build:
+#       needs: version
+#       uses: Neskatin/Workflows/.github/workflows/build-javascript.yml@v2
+#       with:
+#         rootDirectory: '.'
+#         packageManager: 'pnpm'
+#         lint: true
+#         test: true
+#         publishTargets: >-
+#           [
+#             {"mode": "standard", "outputPath": "dist/my-app"},
+#             {"mode": "zip", "outputPath": "dist/my-app"},
+#             {"mode": "docker", "outputPath": "dist/my-app", "imageName": "my-app",
+#              "dockerfile": "docker/Dockerfile.prod",
+#              "additionalFiles": ["nginx/default.conf", "config/startup.sh"]},
+#             {"mode": "npm", "packageName": "@my-owner/my-lib", "outputPath": "dist/my-lib"}
+#           ]
+#         publishArtifacts: true
+#         version: ${{ needs.version.outputs.json }}
+#         artifactSuffix: '_web'
+# =============================================================================
+
+name: Build - JavaScript
+
+on:
+  workflow_call:
+    inputs:
+      # Directory containing the project (package.json and .nvmrc)
+      rootDirectory:
+        description: "Root directory of the project"
+        type: string
+        default: "."
+
+      # Package manager to use for installing dependencies and running scripts.
+      # Ignored when package.json contains a packageManager field.
+      # Supported values: pnpm, npm, yarn, bun
+      packageManager:
+        description: "Package manager: pnpm, npm, yarn, or bun"
+        type: string
+        default: "pnpm"
+
+      # Enable/disable code linting, license, and translation checks
+      lint:
+        description: "Run linting and license validation"
+        type: boolean
+        default: true
+
+      # Enable/disable unit tests execution
+      test:
+        description: "Run unit tests"
+        type: boolean
+        default: true
+
+      # Enable or disable npm audit after install
+      npmAuditEnabled:
+        description: "Enable npm vulnerability audit"
+        type: boolean
+        default: true
+
+      # Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
+      npmAuditMode:
+        description: "npm audit mode: direct or all"
+        type: string
+        default: "direct"
+
+      # Treat audit findings as errors and fail the build
+      npmAuditFailBuild:
+        description: "Fail the build on npm audit findings"
+        type: boolean
+        default: false
+
+      # Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
+      npmAuditLevel:
+        description: "Minimum npm audit severity"
+        type: string
+        default: "high"
+
+      # Optional workflow artifacts (JSON list) to download and copy before build steps run.
+      # Optional per-artifact keys:
+      #   - sourcePath (string) — path inside the downloaded artifact to copy from (default: artifact root)
+      #   - targetPath (string) — destination path relative to the repository root (default: rootDirectory)
+      #   - contents (string) — bash globstar pattern (default: '**')
+      #   - cleanTargetFolder (boolean) — clean target before copying (default: false)
+      #   - overWrite (boolean) — overwrite existing files (default: true)
+      preBuildArtifacts:
+        description: "JSON list of artifacts to download and copy before build"
+        type: string
+        default: "[]"
+
+      # List of publish configurations (JSON).
+      # Supported modes: standard, zip, docker, npm
+      # Optional per-target keys:
+      #   - outputPath (string) — build output directory (default: 'dist')
+      #   - packageName (string) — npm mode only; sets the package name before packing.
+      #     GitHub Packages requires the scope to be the repository owner, e.g. '@my-owner/my-lib'.
+      #   - dockerfile (string) — path to Dockerfile relative to rootDirectory (default: 'Dockerfile'), docker mode only
+      #   - imageName (string) — Docker image name used for tagging (required for docker mode)
+      #   - additionalFiles (list of strings) — extra files/directories to copy into the Docker build
+      #     context, relative to rootDirectory. Docker mode only.
+      # Leave as [] for validation or nightly audits without creating publish artifacts.
+      publishTargets:
+        description: "JSON list of publish targets (mode + options)"
+        type: string
+        default: "[]"
+
+      # Upload created artifacts as workflow artifacts.
+      # Set to false to exercise build/package steps without uploading artifacts.
+      publishArtifacts:
+        description: "Upload created artifacts as workflow artifacts"
+        type: boolean
+        default: true
+
+      # Version JSON emitted by build-version.yml (`json` output).
+      # Required when publishTargets is not empty and publishArtifacts is true.
+      # Expected keys: core, semver, fullSemver, sha, shortSha
+      version:
+        description: "Version JSON from build-version.yml"
+        type: string
+        default: "{}"
+
+      # Optional suffix appended to artifact names (e.g. '_web' → spa_web).
+      # Artifact names must be unique within a workflow run.
+      artifactSuffix:
+        description: "Suffix appended to artifact names"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Optional token with read:packages used for GitHub Packages npm registries
+      packagesToken:
+        description: "Token for GitHub Packages install (defaults to GITHUB_TOKEN)"
+        required: false
+
+    outputs:
+      nodeVersion:
+        description: "Resolved Node.js version"
+        value: ${{ jobs.job_build_spa.outputs.nodeVersion }}
+      packageManagerVersion:
+        description: "Resolved package manager version"
+        value: ${{ jobs.job_build_spa.outputs.packageManagerVersion }}
+      packageManagerName:
+        description: "Resolved package manager name"
+        value: ${{ jobs.job_build_spa.outputs.packageManagerName }}
+
+jobs:
+  job_build_spa:
+    name: "JS: Build & Publish"
+    runs-on: ${{ inputs.runsOn }}
+
+    defaults:
+      run:
+        shell: bash
+
+    outputs:
+      nodeVersion: ${{ steps.nodeInfo.outputs.nodeVersion }}
+      packageManagerVersion: ${{ steps.nodeInfo.outputs.packageManagerVersion }}
+      packageManagerName: ${{ steps.nodeInfo.outputs.packageManagerName }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Checkout Repository
+      # ------------------------------------------------------------
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # Parse and Validate JSON Inputs
+      # ------------------------------------------------------------
+      - name: Parse and validate inputs
+        id: cfg
+        env:
+          PACKAGE_MANAGER: ${{ inputs.packageManager }}
+          AUDIT_MODE: ${{ inputs.npmAuditMode }}
+          AUDIT_LEVEL: ${{ inputs.npmAuditLevel }}
+          PRE_BUILD_ARTIFACTS: ${{ inputs.preBuildArtifacts }}
+          PUBLISH_TARGETS: ${{ inputs.publishTargets }}
+          VERSION_JSON: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          error=0
+
+          case "$PACKAGE_MANAGER" in
+            pnpm|npm|yarn|bun) ;;
+            *) echo "::error::Invalid packageManager '$PACKAGE_MANAGER'. Supported values: pnpm, npm, yarn, bun."; error=1 ;;
+          esac
+
+          case "$AUDIT_MODE" in
+            direct|all) ;;
+            *) echo "::error::Invalid npmAuditMode '$AUDIT_MODE'. Supported values: direct, all."; error=1 ;;
+          esac
+
+          case "$AUDIT_LEVEL" in
+            low|moderate|high|critical) ;;
+            *) echo "::error::Invalid npmAuditLevel '$AUDIT_LEVEL'. Supported values: low, moderate, high, critical."; error=1 ;;
+          esac
+
+          prebuild="${PRE_BUILD_ARTIFACTS:-[]}"
+          targets="${PUBLISH_TARGETS:-[]}"
+          version="${VERSION_JSON:-}"
+          [ -n "$version" ] || version='{}'
+
+          if ! jq -e 'type == "array"' <<<"$prebuild" >/dev/null 2>&1; then
+            echo "::error::preBuildArtifacts must be a JSON array."
+            error=1
+          elif ! jq -e 'all(.[]; (.artifactName // "") != "")' <<<"$prebuild" >/dev/null; then
+            echo "::error::Every preBuildArtifacts entry requires artifactName."
+            error=1
+          fi
+
+          if ! jq -e 'type == "array"' <<<"$targets" >/dev/null 2>&1; then
+            echo "::error::publishTargets must be a JSON array."
+            error=1
+          else
+            invalid=$(jq -r '.[] | select((.mode // "") | IN("standard","zip","docker","npm") | not) | tojson' <<<"$targets")
+            if [ -n "$invalid" ]; then
+              echo "::error::Every publish target requires a mode of standard, zip, docker, or npm. Invalid: $invalid"
+              error=1
+            fi
+            invalid=$(jq -r '.[] | select(.mode == "docker" and (.imageName // "") == "") | tojson' <<<"$targets")
+            if [ -n "$invalid" ]; then
+              echo "::error::Docker publish targets require imageName. Invalid: $invalid"
+              error=1
+            fi
+          fi
+
+          if ! jq -e 'type == "object"' <<<"$version" >/dev/null 2>&1; then
+            echo "::error::version must be a JSON object (use needs.<job>.outputs.json from build-version.yml)."
+            error=1
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
+
+          # Expose version values and staging directory to all following steps
+          {
+            echo "SEMVER_CORE=$(jq -r '.core // ""' <<<"$version")"
+            echo "SEMVER_SEMVER=$(jq -r '.semver // ""' <<<"$version")"
+            echo "SEMVER_FULLSEMVER=$(jq -r '.fullSemver // ""' <<<"$version")"
+            echo "SEMVER_SHA=$(jq -r '.sha // ""' <<<"$version")"
+            echo "SEMVER_SHORTSHA=$(jq -r '.shortSha // ""' <<<"$version")"
+            echo "ARTIFACTS_DIR=$RUNNER_TEMP/artifacts"
+          } >> "$GITHUB_ENV"
+
+          prebuildCount=$(jq 'length' <<<"$prebuild")
+          if [ "$prebuildCount" -eq 1 ]; then
+            prebuildPattern=$(jq -r '.[0].artifactName' <<<"$prebuild")
+          else
+            prebuildPattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$prebuild")}"
+          fi
+
+          {
+            echo "targetCount=$(jq 'length' <<<"$targets")"
+            echo "prebuildCount=$prebuildCount"
+            echo "prebuildPattern=$prebuildPattern"
+            for mode in standard zip docker npm; do
+              echo "has_${mode}=$(jq --arg m "$mode" 'any(.[]; .mode == $m)' <<<"$targets")"
+            done
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Publish targets:"
+          jq -r '.[] | "  - \(.mode): \(.outputPath // "dist")"' <<<"$targets"
+
+      # ------------------------------------------------------------
+      # Download Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - name: Download pre-build artifacts
+        if: steps.cfg.outputs.prebuildCount != '0'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ steps.cfg.outputs.prebuildPattern }}
+          path: ${{ runner.temp }}/prebuild-artifacts
+
+      # ------------------------------------------------------------
+      # Copy Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - name: Copy pre-build artifacts
+        if: steps.cfg.outputs.prebuildCount != '0'
+        env:
+          PRE_BUILD_ARTIFACTS: ${{ inputs.preBuildArtifacts }}
+          ROOT_DIR: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar dotglob nullglob
+
+          while IFS= read -r item; do
+            name=$(jq -r '.artifactName' <<<"$item")
+            sourcePath=$(jq -r '.sourcePath // "."' <<<"$item")
+            targetPath=$(jq -r --arg d "$ROOT_DIR" '.targetPath // $d' <<<"$item")
+            contents=$(jq -r '.contents // "**"' <<<"$item")
+            clean=$(jq -r '.cleanTargetFolder // false' <<<"$item")
+            overwrite=$(jq -r 'if .overWrite == null then true else .overWrite end' <<<"$item")
+
+            src="$RUNNER_TEMP/prebuild-artifacts/$name/$sourcePath"
+            dest="$GITHUB_WORKSPACE/$targetPath"
+
+            echo "::group::Copy pre-build artifact: $name"
+            echo "Source:   $src"
+            echo "Target:   $dest"
+            echo "Contents: $contents"
+
+            if [ ! -d "$src" ]; then
+              echo "::error::Pre-build artifact path not found: $src"
+              exit 1
+            fi
+
+            if [ "$clean" = "true" ]; then
+              echo "Cleaning target folder: $dest"
+              rm -rf "$dest"
+            fi
+            mkdir -p "$dest"
+
+            copied=0
+            pushd "$src" >/dev/null
+            # shellcheck disable=SC2086 # contents is an intentional glob pattern
+            for file in $contents; do
+              [ -f "$file" ] || continue
+              if [ -e "$dest/$file" ] && [ "$overwrite" != "true" ]; then
+                echo "Skipping existing file: $file"
+                continue
+              fi
+              mkdir -p "$dest/$(dirname "$file")"
+              cp "$file" "$dest/$file"
+              copied=$((copied + 1))
+            done
+            popd >/dev/null
+
+            echo "Copied $copied file(s)."
+            echo "::endgroup::"
+          done < <(jq -c '.[]' <<<"$PRE_BUILD_ARTIFACTS")
+
+      # ------------------------------------------------------------
+      # Validate Version (Only if Uploading Artifacts)
+      # ------------------------------------------------------------
+      - name: Validate version is set
+        if: steps.cfg.outputs.targetCount != '0' && inputs.publishArtifacts
+        run: |
+          set -euo pipefail
+
+          error=0
+
+          for pair in \
+            "core:$SEMVER_CORE" \
+            "semver:$SEMVER_SEMVER" \
+            "fullSemver:$SEMVER_FULLSEMVER" \
+            "sha:$SEMVER_SHA" \
+            "shortSha:$SEMVER_SHORTSHA"; do
+            key="${pair%%:*}"
+            value="${pair#*:}"
+            if [ -z "$value" ]; then
+              echo "ERROR: version.$key is not set"
+              error=1
+            else
+              echo "version.$key: $value"
+            fi
+          done
+
+          if [ "$error" -ne 0 ]; then
+            echo "::error::Version validation failed. All version fields are required when publish targets are defined."
+            exit 1
+          fi
+
+          echo "Version validation passed."
+
+      # ------------------------------------------------------------
+      # Update Version in package.json (When Supplied)
+      # ------------------------------------------------------------
+      - name: Update version in package.json
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SEMVER_CORE" ]; then
+            echo "No version supplied; keeping package.json unchanged."
+            exit 0
+          fi
+
+          echo "Updating package version to: $SEMVER_CORE"
+
+          find . -name "package.json" -type f \
+            -not -path "*/node_modules/*" | while read -r file; do
+            echo "Processing: $file"
+            sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$SEMVER_CORE\"/g" "$file"
+
+            echo "Updated version:"
+            grep "\"version\":" "$file" || true
+          done
+
+      # ------------------------------------------------------------
+      # Update Version Query Parameters (When Supplied)
+      # ------------------------------------------------------------
+      - name: Update version query parameters in HTML files
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SEMVER_SHORTSHA" ]; then
+            echo "No version SHA supplied; keeping query parameters unchanged."
+            exit 0
+          fi
+
+          echo "Updating query parameters with SHA: $SEMVER_SHORTSHA"
+
+          find . -name "index.html" -type f -not -path "*/node_modules/*" | while read -r file; do
+            echo "Processing: $file"
+            sed -i "s/?x-version=0/?x-version=$SEMVER_SHORTSHA/g" "$file"
+          done
+
+          find . -name "manifest.webmanifest" -type f -not -path "*/node_modules/*" | while read -r file; do
+            echo "Processing: $file"
+            sed -i "s/?x-version=0/?x-version=$SEMVER_SHORTSHA/g" "$file"
+          done
+
+          echo "Version query parameters updated."
+
+      # ------------------------------------------------------------
+      # Update Version in version.json (When Supplied)
+      # ------------------------------------------------------------
+      - name: Update version in version.json
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SEMVER_CORE" ]; then
+            echo "No version supplied; keeping version.json unchanged."
+            exit 0
+          fi
+
+          find . -name "version.json" -type f -not -path "*/node_modules/*" | while read -r file; do
+            echo "Updating version in: $file"
+            jq --arg core "$SEMVER_CORE" \
+               --arg semver "$SEMVER_SEMVER" \
+               --arg fullsemver "$SEMVER_FULLSEMVER" \
+               --arg sha "$SEMVER_SHA" \
+               --arg shortsha "$SEMVER_SHORTSHA" \
+               '. + {Version: {Core: $core, SemVer: $semver, FullSemVer: $fullsemver, Sha: $sha, ShortSha: $shortsha}}' \
+               "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+            echo "Updated content:"
+            cat "$file"
+          done
+
+      # ------------------------------------------------------------
+      # Read Node.js version from .nvmrc
+      # ------------------------------------------------------------
+      - name: Read Node.js version from .nvmrc
+        id: nvmrc
+        env:
+          ROOT_DIR: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          NVMRC_PATH="$ROOT_DIR/.nvmrc"
+
+          if [ ! -f "$NVMRC_PATH" ]; then
+            echo "::error::.nvmrc file not found at: $NVMRC_PATH"
+            exit 1
+          fi
+
+          NODE_VERSION=$(tr -d '[:space:]' < "$NVMRC_PATH")
+
+          # Strip leading 'v' if present (e.g. v20.11.0 → 20.11.0)
+          NODE_VERSION="${NODE_VERSION#v}"
+
+          if [ -z "$NODE_VERSION" ]; then
+            echo "::error::.nvmrc file is empty"
+            exit 1
+          fi
+
+          echo "Resolved Node.js version from .nvmrc: $NODE_VERSION"
+          echo "version=$NODE_VERSION" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # ------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ steps.nvmrc.outputs.version }}
+          package-manager-cache: false
+
+      # ------------------------------------------------------------
+      # Resolve Package Manager
+      # Uses package.json packageManager when present; otherwise falls
+      # back to the packageManager input.
+      # ------------------------------------------------------------
+      - name: Resolve package manager
+        env:
+          ROOT_DIR: ${{ inputs.rootDirectory }}
+          PACKAGE_MANAGER: ${{ inputs.packageManager }}
+        run: |
+          set -euo pipefail
+
+          PACKAGE_JSON="$ROOT_DIR/package.json"
+          RESOLVED_SPEC=""
+
+          if [ -f "$PACKAGE_JSON" ]; then
+            RESOLVED_SPEC=$(jq -r '.packageManager // ""' "$PACKAGE_JSON")
+          fi
+
+          if [ -n "$RESOLVED_SPEC" ]; then
+            RESOLVED_MANAGER="${RESOLVED_SPEC%%@*}"
+            echo "Resolved package manager from package.json: $RESOLVED_SPEC"
+            echo "packageManager input ignored: $PACKAGE_MANAGER"
+          else
+            RESOLVED_MANAGER="$PACKAGE_MANAGER"
+            RESOLVED_SPEC="$PACKAGE_MANAGER"
+            echo "No packageManager field found in package.json. Using input: $RESOLVED_MANAGER"
+          fi
+
+          case "$RESOLVED_MANAGER" in
+            pnpm)
+              if [ "$RESOLVED_SPEC" = "pnpm" ]; then RESOLVED_SPEC="pnpm@latest"; fi
+              ;;
+            yarn)
+              if [ "$RESOLVED_SPEC" = "yarn" ]; then RESOLVED_SPEC="yarn@stable"; fi
+              ;;
+            npm|bun) ;;
+            *)
+              echo "::error::Unsupported package manager: $RESOLVED_MANAGER"
+              echo "Supported values: pnpm, npm, yarn, bun"
+              exit 1
+              ;;
+          esac
+
+          echo "PKG_MANAGER=$RESOLVED_MANAGER" >> "$GITHUB_ENV"
+          echo "PKG_MANAGER_SPEC=$RESOLVED_SPEC" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Setup Package Manager
+      # Installs and activates the resolved package manager.
+      # ------------------------------------------------------------
+      - name: Setup package manager
+        run: |
+          set -euo pipefail
+
+          ensure_corepack() {
+            if ! command -v corepack >/dev/null 2>&1; then
+              echo "corepack is not bundled with this Node.js version — installing it"
+              npm install -g corepack
+            fi
+            corepack enable
+          }
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              ensure_corepack
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              pnpm --version
+              ;;
+            npm)
+              if [ "$PKG_MANAGER_SPEC" != "npm" ]; then
+                npm install -g "$PKG_MANAGER_SPEC"
+              else
+                echo "npm is bundled with Node.js — verifying installation"
+              fi
+              npm --version
+              ;;
+            yarn)
+              ensure_corepack
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+              echo "$BUN_INSTALL/bin" >> "$GITHUB_PATH"
+              bun --version
+              ;;
+            *)
+              echo "::error::Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Publish Resolved Node.js and Package Manager Versions as Outputs
+      # ------------------------------------------------------------
+      - name: Publish Node.js and package manager versions as outputs
+        id: nodeInfo
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          NODE_VERSION=$(node --version)
+          PM_VERSION=$($PKG_MANAGER --version)
+
+          echo "Resolved Node.js version:         $NODE_VERSION"
+          echo "Resolved $PKG_MANAGER version:    $PM_VERSION"
+
+          {
+            echo "nodeVersion=$NODE_VERSION"
+            echo "packageManagerVersion=$PM_VERSION"
+            echo "packageManagerName=$PKG_MANAGER"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Authenticate GitHub Packages npm registries
+      # Adds an auth token line to every .npmrc that references
+      # npm.pkg.github.com. The token is read from NODE_AUTH_TOKEN,
+      # which is only provided to the steps that need it.
+      # ------------------------------------------------------------
+      - name: Authenticate GitHub Packages npm registries
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          FOUND=0
+          while IFS= read -r -d '' rcFile; do
+            if grep -q "npm.pkg.github.com" "$rcFile"; then
+              if ! grep -q "//npm.pkg.github.com/:_authToken" "$rcFile"; then
+                printf '\n//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' >> "$rcFile"
+              fi
+              echo "Authenticated GitHub Packages registry in: $rcFile"
+              FOUND=$((FOUND + 1))
+            fi
+          done < <(find . -name ".npmrc" -type f -not -path "*/node_modules/*" -print0)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No .npmrc referencing npm.pkg.github.com found."
+          fi
+
+      # ------------------------------------------------------------
+      # Install Dependencies
+      # Uses the resolved package manager with a frozen/immutable
+      # lockfile to ensure reproducible builds.
+      # ------------------------------------------------------------
+      - name: Install dependencies
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.packagesToken || github.token }}
+        run: |
+          set -euo pipefail
+
+          case "$PKG_MANAGER" in
+            pnpm) pnpm install --frozen-lockfile ;;
+            npm)  npm ci ;;
+            yarn) yarn install --immutable ;;
+            bun)  bun install --frozen-lockfile ;;
+            *)
+              echo "::error::Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # NPM Vulnerability Audit (Only if Audit Enabled)
+      # Runs npm audit and filters results based on mode:
+      #   - direct: only fails on vulnerabilities in packages listed
+      #             in package.json (uses isDirect field from JSON output)
+      #   - all:    fails on any vulnerability including transitive
+      # ------------------------------------------------------------
+      - name: Run npm vulnerability audit
+        if: inputs.npmAuditEnabled
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          AUDIT_MODE: ${{ inputs.npmAuditMode }}
+          AUDIT_LEVEL: ${{ inputs.npmAuditLevel }}
+          AUDIT_FAIL_BUILD: ${{ inputs.npmAuditFailBuild }}
+          NODE_AUTH_TOKEN: ${{ secrets.packagesToken || github.token }}
+        run: |
+          set -euo pipefail
+
+          echo "Running vulnerability audit (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
+
+          # Always run full audit and capture JSON — exit code is handled manually
+          AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
+
+          if [ -z "$AUDIT_JSON" ] || [ "$AUDIT_JSON" = "{}" ]; then
+            echo "No audit output returned."
+            exit 0
+          fi
+
+          if ! jq -e '.vulnerabilities' <<<"$AUDIT_JSON" >/dev/null 2>&1; then
+            echo "::warning::npm audit did not return vulnerability data (for example: no package-lock.json). Output: $(jq -c '.error // .' <<<"$AUDIT_JSON" 2>/dev/null || echo "$AUDIT_JSON")"
+            exit 0
+          fi
+
+          if [ "$AUDIT_MODE" = "direct" ]; then
+            # Filter to direct dependencies only using isDirect field
+            DIRECT_COUNT=$(jq \
+              --arg level "$AUDIT_LEVEL" \
+              '[.vulnerabilities | to_entries[]
+                | select(.value.isDirect == true)
+                | select(.value.severity as $s |
+                    ["low","moderate","high","critical"]
+                    | index($level) as $li
+                    | index($s) as $si
+                    | $si != null and $si >= $li)
+              ] | length' <<<"$AUDIT_JSON")
+
+            TRANSITIVE_COUNT=$(jq \
+              '[.vulnerabilities | to_entries[]
+                | select(.value.isDirect == false or .value.isDirect == null)
+              ] | length' <<<"$AUDIT_JSON")
+
+            echo "Direct vulnerabilities at or above '$AUDIT_LEVEL': $DIRECT_COUNT"
+            echo "Transitive vulnerabilities (informational only):   $TRANSITIVE_COUNT"
+
+            if [ "$TRANSITIVE_COUNT" -gt 0 ]; then
+              echo "::warning::$TRANSITIVE_COUNT transitive vulnerability/vulnerabilities found — these are owned by your dependencies' authors and cannot be fixed directly."
+            fi
+
+            FAIL_COUNT=$DIRECT_COUNT
+          else
+            # All mode — count everything at or above the threshold
+            FAIL_COUNT=$(jq \
+              --arg level "$AUDIT_LEVEL" \
+              '[.vulnerabilities | to_entries[]
+                | select(.value.severity as $s |
+                    ["low","moderate","high","critical"]
+                    | index($level) as $li
+                    | index($s) as $si
+                    | $si != null and $si >= $li)
+              ] | length' <<<"$AUDIT_JSON")
+
+            echo "Total vulnerabilities at or above '$AUDIT_LEVEL': $FAIL_COUNT"
+          fi
+
+          if [ "$FAIL_COUNT" -gt 0 ]; then
+            if [ "$AUDIT_FAIL_BUILD" = "true" ]; then
+              echo "::error::$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL'. Failing the build."
+              exit 1
+            else
+              echo "::warning::$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL', but npmAuditFailBuild is disabled."
+            fi
+          else
+            echo "Vulnerability audit passed — no issues found at level '$AUDIT_LEVEL'."
+          fi
+
+      # ------------------------------------------------------------
+      # Check for License Violations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - name: Check licenses of dependencies
+        if: inputs.lint
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          $PKG_MANAGER run license
+
+      # ------------------------------------------------------------
+      # Lint Code (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - name: Run linting
+        if: inputs.lint
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          $PKG_MANAGER run lint
+
+      # ------------------------------------------------------------
+      # Check Translations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - name: Check translations
+        if: inputs.lint
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          $PKG_MANAGER run i18n
+
+      # ------------------------------------------------------------
+      # Build Project
+      # ------------------------------------------------------------
+      - name: Build project
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          $PKG_MANAGER run build
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with Code Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Run tests with coverage
+        if: inputs.test
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          $PKG_MANAGER run test
+
+      # ------------------------------------------------------------
+      # Write Test Result Summary (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Write test result summary
+        if: always() && inputs.test
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t JUNIT_FILES < <(find . -name "junit*.xml" -type f -not -path "*/node_modules/*" | sort)
+
+          {
+            echo "## JavaScript Tests"
+            echo ""
+            if [ "${#JUNIT_FILES[@]}" -eq 0 ]; then
+              echo "No JUnit result files were found."
+            else
+              echo "| Result file | Tests | Failures | Errors |"
+              echo "|---|---:|---:|---:|"
+              for junit in "${JUNIT_FILES[@]}"; do
+                root=$(grep -o -m 1 '<testsuites[^>]*\|<testsuite [^>]*' "$junit" | head -n 1 || true)
+                tests=$(sed -nE 's/.* tests="([0-9]+)".*/\1/p' <<<"$root")
+                failures=$(sed -nE 's/.* failures="([0-9]+)".*/\1/p' <<<"$root")
+                errors=$(sed -nE 's/.* errors="([0-9]+)".*/\1/p' <<<"$root")
+                echo "| \`$junit\` | ${tests:-?} | ${failures:-0} | ${errors:-0} |"
+              done
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------
+      # Upload Test Results and Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Upload test results and coverage
+        if: always() && inputs.test
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results${{ inputs.artifactSuffix }}
+          path: |
+            ${{ inputs.rootDirectory }}/**/junit*.xml
+            ${{ inputs.rootDirectory }}/coverage/**
+            !${{ inputs.rootDirectory }}/**/node_modules/**
+          if-no-files-found: warn
+
+      # ============================================================
+      # Publish Targets
+      # Iterates over each entry in publishTargets and runs the
+      # appropriate publish step based on mode. Outputs are staged
+      # per mode and uploaded once per mode below.
+      # ============================================================
+      - name: Create publish target outputs
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          PUBLISH_TARGETS: ${{ inputs.publishTargets }}
+        run: |
+          set -euo pipefail
+
+          # Fallback when no version is supplied (mirrors the Azure DevOps Build.BuildId fallback)
+          BUILD_ID="$GITHUB_RUN_ID"
+
+          # ------------------------------------------------------------
+          # Publish: standard
+          # Copies the build output into the spa artifact staging folder.
+          # ------------------------------------------------------------
+          publish_standard() {
+            local output_dir="$1"
+            local STAGING="$ARTIFACTS_DIR/spa"
+
+            if [ ! -d "./$output_dir" ]; then
+              echo "::error::Output directory not found: ./$output_dir"
+              exit 1
+            fi
+
+            mkdir -p "$STAGING"
+            cp -r "./$output_dir/." "$STAGING/"
+            echo "Staged $output_dir for the spa artifact."
+          }
+
+          # ------------------------------------------------------------
+          # Publish: zip
+          # Compresses the build output directory into a .zip archive.
+          # ------------------------------------------------------------
+          publish_zip() {
+            local output_dir="$1"
+            local ZIP_OUTPUT="$ARTIFACTS_DIR/zip"
+            mkdir -p "$ZIP_OUTPUT"
+
+            if [ ! -d "./$output_dir" ]; then
+              echo "::error::Output directory not found: ./$output_dir"
+              exit 1
+            fi
+
+            local PROJECT_NAME ZIP_FILE
+            PROJECT_NAME=$(basename "$output_dir")
+            ZIP_FILE="$ZIP_OUTPUT/${PROJECT_NAME}-${SEMVER_SEMVER:-$BUILD_ID}.zip"
+
+            echo "Creating zip archive from: ./$output_dir"
+            echo "Archive path: $ZIP_FILE"
+            (cd "./$output_dir" && zip -qr "$ZIP_FILE" .)
+            ls -lh "$ZIP_FILE"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: docker
+          # Builds the Docker image locally and exports it as a .tar
+          # archive via `docker save`. Supports custom Dockerfile path
+          # and additional files.
+          # ------------------------------------------------------------
+          publish_docker() {
+            local target="$1" index="$2"
+            local output_dir dockerfile image_name file
+            output_dir=$(jq -r '.outputPath // "dist"' <<<"$target")
+            dockerfile=$(jq -r '.dockerfile // "Dockerfile"' <<<"$target")
+            image_name=$(jq -r '.imageName' <<<"$target")
+
+            local DOCKER_CONTEXT="$RUNNER_TEMP/docker-build-$index"
+            rm -rf "$DOCKER_CONTEXT"
+            mkdir -p "$DOCKER_CONTEXT"
+
+            if [ ! -d "./$output_dir" ]; then
+              echo "::error::Output directory not found: ./$output_dir"
+              exit 1
+            fi
+            echo "Copying build output from: ./$output_dir"
+            cp -r "./$output_dir" "$DOCKER_CONTEXT/app"
+
+            if [ ! -f "./$dockerfile" ]; then
+              echo "::error::Dockerfile not found at: ./$dockerfile"
+              exit 1
+            fi
+            echo "Copying Dockerfile from: ./$dockerfile"
+            cp "./$dockerfile" "$DOCKER_CONTEXT/Dockerfile"
+
+            if [ -f ".dockerignore" ]; then
+              echo "Copying .dockerignore"
+              cp ".dockerignore" "$DOCKER_CONTEXT/"
+            fi
+
+            # Copy additional files into Docker build context
+            while IFS= read -r file; do
+              [ -n "$file" ] || continue
+              if [ ! -e "./$file" ]; then
+                echo "::error::Additional file/directory not found: ./$file"
+                exit 1
+              fi
+              local TARGET_DIR
+              TARGET_DIR="$DOCKER_CONTEXT/$(dirname "$file")"
+              mkdir -p "$TARGET_DIR"
+              echo "Copying additional file: ./$file → $TARGET_DIR/"
+              cp -r "./$file" "$TARGET_DIR/"
+            done < <(jq -r '.additionalFiles // [] | .[]' <<<"$target")
+
+            echo "Docker build context prepared:"
+            ls -lhR "$DOCKER_CONTEXT" | head -100
+
+            local image_version="${SEMVER_SEMVER:-$BUILD_ID}"
+            local IMAGE_TAG="${image_name}:${image_version}"
+
+            echo "Building Docker image: $IMAGE_TAG"
+            docker build -t "$IMAGE_TAG" "$DOCKER_CONTEXT"
+
+            local DOCKER_OUTPUT="$ARTIFACTS_DIR/docker"
+            mkdir -p "$DOCKER_OUTPUT"
+            local TAR_PATH="$DOCKER_OUTPUT/${image_name//\//_}-${image_version}.tar"
+
+            echo "Saving Docker image to: $TAR_PATH"
+            docker save -o "$TAR_PATH" "$IMAGE_TAG"
+            ls -lh "$TAR_PATH"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: npm
+          # Packs the library for publishing to an npm registry. When
+          # packageName is set it becomes the package name; a missing
+          # repository field is set to this GitHub repository so GitHub
+          # Packages links the package to it.
+          # ------------------------------------------------------------
+          publish_npm() {
+            local target="$1"
+            local output_dir package_name
+            output_dir=$(jq -r '.outputPath // "dist"' <<<"$target")
+            package_name=$(jq -r '.packageName // ""' <<<"$target")
+
+            local PACKAGE_DIR="$ARTIFACTS_DIR/npm-packages"
+            mkdir -p "$PACKAGE_DIR"
+
+            if [ ! -f "./$output_dir/package.json" ]; then
+              echo "::error::package.json not found in output directory: ./$output_dir"
+              exit 1
+            fi
+
+            local pkg="./$output_dir/package.json"
+            if [ -n "$package_name" ]; then
+              echo "Setting package name: $package_name"
+              jq --arg n "$package_name" '.name = $n' "$pkg" > "$pkg.tmp" && mv "$pkg.tmp" "$pkg"
+            fi
+            if ! jq -e '.repository' "$pkg" >/dev/null 2>&1; then
+              jq --arg url "git+${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+                '.repository = {type: "git", url: $url}' "$pkg" > "$pkg.tmp" && mv "$pkg.tmp" "$pkg"
+            fi
+
+            echo "Packing npm package from: ./$output_dir"
+            echo "Package name:    $(jq -r '.name' "$pkg")"
+            echo "Package version: $(jq -r '.version' "$pkg")"
+            echo "Package manager: $PKG_MANAGER"
+
+            (
+              cd "./$output_dir"
+              case "$PKG_MANAGER" in
+                yarn) yarn pack --out "$PACKAGE_DIR/%s-%v.tgz" ;;
+                bun)  bun pm pack --destination "$PACKAGE_DIR" ;;
+                pnpm) pnpm pack --pack-destination "$PACKAGE_DIR" ;;
+                *)    npm pack --pack-destination "$PACKAGE_DIR" ;;
+              esac
+            )
+
+            ls -lh "$PACKAGE_DIR"
+          }
+
+          index=0
+          while IFS= read -r target; do
+            index=$((index + 1))
+            mode=$(jq -r '.mode' <<<"$target")
+            output_dir=$(jq -r '.outputPath // "dist"' <<<"$target")
+
+            echo "::group::[$index] Publish $mode: $output_dir"
+            case "$mode" in
+              standard) publish_standard "$output_dir" ;;
+              zip)      publish_zip "$output_dir" ;;
+              docker)   publish_docker "$target" "$index" ;;
+              npm)      publish_npm "$target" ;;
+            esac
+            echo "::endgroup::"
+          done < <(jq -c '.[]' <<<"$PUBLISH_TARGETS")
+
+      # ------------------------------------------------------------
+      # Upload: standard
+      # ------------------------------------------------------------
+      - name: Upload standard artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_standard == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: spa${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/spa
+          include-hidden-files: true
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: zip
+      # ------------------------------------------------------------
+      - name: Upload zip artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_zip == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/zip
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: docker
+      # ------------------------------------------------------------
+      - name: Upload Docker image artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_docker == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/docker
+          compression-level: 0
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: npm
+      # ------------------------------------------------------------
+      - name: Upload npm packages
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_npm == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/npm-packages
+          if-no-files-found: error

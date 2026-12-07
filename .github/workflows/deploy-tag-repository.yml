@@ -1,0 +1,335 @@
+# =============================================================================
+# Workflow: deploy-tag-repository.yml
+#
+# Purpose:
+#   Creates and pushes one or more Git tags to the repository.
+#   Uses version information passed via the `version` input.
+#   Supports annotated tags with release notes and metadata.
+#   Supports multiple tags per run (e.g., nuget-version, npm-version).
+#   Supports custom tags with no version (e.g., 'latest', 'stable').
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, git)
+#
+# Features:
+#   - Creates annotated or lightweight Git tags
+#   - Supports force-overwrite of existing tags
+#   - Embeds version and build metadata in annotated tags
+#   - Supports multiple version tags in a single run
+#   - Supports custom static tags without version suffix
+#
+# Notes:
+#   - The calling job must grant `contents: write`.
+#   - Tags pushed with GITHUB_TOKEN do not trigger other workflows.
+#
+# Inputs:
+#   - tags (JSON list of { prefix?, useVersionCore?, annotated?, force?, customTag? })
+#   - version (JSON from build-version.yml `json` output; required for version-based tags)
+#   - environment
+#   - runsOn
+#
+# Outputs:
+#   - tags — Space-separated list of the created tags
+#
+# Usage:
+#   jobs:
+#     tag:
+#       needs: [version, publish]
+#       permissions:
+#         contents: write
+#       uses: Neskatin/Workflows/.github/workflows/deploy-tag-repository.yml@v2
+#       with:
+#         tags: >-
+#           [
+#             {"prefix": "nuget-v", "useVersionCore": true, "annotated": true, "force": false},
+#             {"prefix": "npm-v", "useVersionCore": false, "annotated": true, "force": false},
+#             {"customTag": "latest", "annotated": false, "force": true},
+#             {"customTag": "stable", "annotated": true, "force": true}
+#           ]
+#         version: ${{ needs.version.outputs.json }}
+# =============================================================================
+
+name: Deploy - Tag Repository
+
+on:
+  workflow_call:
+    inputs:
+      # List of tags to create (JSON). Each entry supports:
+      #   - prefix:          Tag prefix (e.g., 'nuget-v', 'npm-v'). Used with version-based tags.
+      #   - useVersionCore:  Use core version (true) or semver (false). Ignored when customTag is set.
+      #   - annotated:       Create annotated tag with message (true/false)
+      #   - force:           Overwrite existing tag (true/false)
+      #   - customTag:       A static tag name with no version (e.g., 'latest', 'stable'). Overrides prefix/useVersionCore.
+      tags:
+        description: "JSON list of tag definitions"
+        type: string
+        default: '[{"prefix": "v", "useVersionCore": true, "annotated": true, "force": false}]'
+
+      # Version JSON emitted by build-version.yml (`json` output).
+      # Expected keys: core, semver, fullSemver, sha, shortSha
+      version:
+        description: "Version JSON from build-version.yml"
+        type: string
+        default: "{}"
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    outputs:
+      tags:
+        description: "Space-separated list of created tags"
+        value: ${{ jobs.job_tag_repository.outputs.tags }}
+
+jobs:
+  job_tag_repository:
+    name: "Git: Tag Repository"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    permissions:
+      contents: write
+
+    defaults:
+      run:
+        shell: bash
+
+    outputs:
+      tags: ${{ steps.tag.outputs.tags }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Validate Tag Definitions
+      # ------------------------------------------------------------
+      - name: Validate tag definitions
+        env:
+          TAGS: ${{ inputs.tags }}
+          VERSION_JSON: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          version="${VERSION_JSON:-}"
+          [ -n "$version" ] || version='{}'
+
+          if ! jq -e 'type == "array" and length > 0' <<<"${TAGS:-}" >/dev/null 2>&1; then
+            echo "::error::tags must be a non-empty JSON array."
+            exit 1
+          fi
+          if ! jq -e 'type == "object"' <<<"$version" >/dev/null 2>&1; then
+            echo "::error::version must be a JSON object (use needs.<job>.outputs.json from build-version.yml)."
+            exit 1
+          fi
+
+          {
+            echo "SEMVER_CORE=$(jq -r '.core // ""' <<<"$version")"
+            echo "SEMVER_SEMVER=$(jq -r '.semver // ""' <<<"$version")"
+            echo "SEMVER_FULLSEMVER=$(jq -r '.fullSemver // ""' <<<"$version")"
+            echo "SEMVER_SHA=$(jq -r '.sha // ""' <<<"$version")"
+            echo "SEMVER_SHORTSHA=$(jq -r '.shortSha // ""' <<<"$version")"
+          } >> "$GITHUB_ENV"
+
+          jq -r '.[] | "  - \(.customTag // ((.prefix // "") + "<version>"))"' <<<"$TAGS"
+
+      # ------------------------------------------------------------
+      # Checkout Repository (full history for tagging)
+      # ------------------------------------------------------------
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # Configure Git
+      # ------------------------------------------------------------
+      - name: Configure Git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # ------------------------------------------------------------
+      # Fetch all existing tags once
+      # ------------------------------------------------------------
+      - name: Fetch remote tags
+        run: |
+          set -euo pipefail
+          git fetch --tags --force
+
+      # ------------------------------------------------------------
+      # Create and push each tag (loop over tag definitions)
+      # ------------------------------------------------------------
+      - name: Create and push tags
+        id: tag
+        env:
+          TAGS: ${{ inputs.tags }}
+        run: |
+          set -euo pipefail
+
+          validate_version() {
+            local prefix="$1" error=0 pair key value
+            for pair in \
+              "core:$SEMVER_CORE" \
+              "semver:$SEMVER_SEMVER" \
+              "fullSemver:$SEMVER_FULLSEMVER" \
+              "sha:$SEMVER_SHA" \
+              "shortSha:$SEMVER_SHORTSHA"; do
+              key="${pair%%:*}"
+              value="${pair#*:}"
+              if [ -z "$value" ]; then
+                echo "ERROR: version.$key is not set"
+                error=1
+              else
+                echo "version.$key: $value"
+              fi
+            done
+
+            if [ "$error" -ne 0 ]; then
+              echo "::error::Version validation failed. All version fields are required for version-based tags."
+              exit 1
+            fi
+            echo "Version validation passed for tag prefix '$prefix'."
+          }
+
+          CREATED=()
+
+          while IFS= read -r tag; do
+            TAG_PREFIX=$(jq -r '.prefix // ""' <<<"$tag")
+            TAG_CUSTOM=$(jq -r '.customTag // ""' <<<"$tag")
+            USE_VERSION_CORE=$(jq -r '.useVersionCore // false' <<<"$tag")
+            ANNOTATED=$(jq -r '.annotated // false' <<<"$tag")
+            FORCE=$(jq -r '.force // false' <<<"$tag")
+
+            echo "::group::Tag: ${TAG_CUSTOM:-$TAG_PREFIX}"
+
+            # Determine tag name
+            if [ -n "$TAG_CUSTOM" ]; then
+              TAG_NAME="$TAG_CUSTOM"
+              IS_CUSTOM=true
+              echo "Using custom tag (no version): $TAG_NAME"
+            else
+              IS_CUSTOM=false
+              validate_version "$TAG_PREFIX"
+              if [ "$USE_VERSION_CORE" = "true" ]; then
+                VERSION="$SEMVER_CORE"
+                echo "Using VERSION_CORE: $VERSION"
+              else
+                VERSION="$SEMVER_SEMVER"
+                echo "Using VERSION_SEMVER: $VERSION"
+              fi
+              TAG_NAME="${TAG_PREFIX}${VERSION}"
+            fi
+            echo "Tag name: $TAG_NAME"
+
+            # Check if tag already exists
+            TAG_EXISTS=false
+            if git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+              TAG_EXISTS=true
+              echo "Tag '$TAG_NAME' already exists"
+              if [ "$FORCE" = "true" ]; then
+                echo "Force mode enabled - tag will be overwritten"
+              else
+                echo "::error::Tag '$TAG_NAME' already exists and force mode is disabled"
+                exit 1
+              fi
+            else
+              echo "Tag '$TAG_NAME' does not exist"
+            fi
+
+            # Delete existing tag if force mode
+            if [ "$TAG_EXISTS" = "true" ] && [ "$FORCE" = "true" ]; then
+              echo "Deleting existing tag locally..."
+              git tag -d "$TAG_NAME" || true
+              echo "Deleting existing tag remotely..."
+              git push origin ":refs/tags/$TAG_NAME" || true
+            fi
+
+            # Create tag
+            if [ "$ANNOTATED" = "true" ]; then
+              echo "Creating annotated tag..."
+              BUILD_INFO="Build Information:
+          - Branch: ${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}
+          - Workflow: $GITHUB_WORKFLOW
+          - Run ID: $GITHUB_RUN_ID
+          - Run Number: $GITHUB_RUN_NUMBER
+          - Requested By: $GITHUB_ACTOR
+          - Timestamp: $(date -u +"%Y-%m-%dT%H:%M:%SZ")
+
+          Repository: $GITHUB_REPOSITORY
+          Commit: $GITHUB_SHA"
+
+              if [ "$IS_CUSTOM" = "true" ]; then
+                MESSAGE="Tag $TAG_NAME
+
+          $BUILD_INFO"
+              else
+                MESSAGE="Release $TAG_NAME
+
+          Version Information:
+          - Core Version: $SEMVER_CORE
+          - SemVer: $SEMVER_SEMVER
+          - Full SemVer: $SEMVER_FULLSEMVER
+          - Commit SHA: $SEMVER_SHA
+          - Short SHA: $SEMVER_SHORTSHA
+
+          $BUILD_INFO"
+              fi
+
+              git tag -a "$TAG_NAME" -m "$MESSAGE"
+            else
+              echo "Creating lightweight tag..."
+              git tag "$TAG_NAME"
+            fi
+
+            if ! git rev-parse -q --verify "refs/tags/$TAG_NAME" >/dev/null; then
+              echo "::error::Failed to create tag '$TAG_NAME'"
+              exit 1
+            fi
+            echo "Tag '$TAG_NAME' created successfully"
+
+            # Push tag to remote
+            echo "Pushing tag to remote: $TAG_NAME"
+            if [ "$FORCE" = "true" ]; then
+              git push origin "refs/tags/$TAG_NAME" --force
+            else
+              git push origin "refs/tags/$TAG_NAME"
+            fi
+            echo "Tag '$TAG_NAME' pushed successfully"
+
+            # Display tag information
+            echo ""
+            echo "=============================================================================="
+            echo "Git Tag Information"
+            echo "=============================================================================="
+            echo "Tag Name:     $TAG_NAME"
+            if [ "$ANNOTATED" = "true" ]; then
+              echo "Tag Type:     Annotated"
+            else
+              echo "Tag Type:     Lightweight"
+            fi
+            if [ "$IS_CUSTOM" = "true" ]; then
+              echo "Tag Kind:     Custom (no version)"
+            else
+              echo "Version Core: $SEMVER_CORE"
+              echo "Version Sem:  $SEMVER_SEMVER"
+              echo "Commit SHA:   $SEMVER_SHA"
+            fi
+            echo ""
+            git show "$TAG_NAME" --no-patch
+            echo "=============================================================================="
+            echo "::endgroup::"
+
+            CREATED+=("$TAG_NAME")
+            echo "- \`$TAG_NAME\` → ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/tree/$TAG_NAME" >> "$GITHUB_STEP_SUMMARY"
+          done < <(jq -c '.[]' <<<"$TAGS")
+
+          echo "tags=${CREATED[*]}" >> "$GITHUB_OUTPUT"

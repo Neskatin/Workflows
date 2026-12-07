@@ -1,0 +1,12 @@
+{
+  "name": "workflows",
+  "private": true,
+  "description": "Dev tooling for the reusable GitHub Actions workflows (formatting only).",
+  "scripts": {
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "devDependencies": {
+    "prettier": "3.10.2"
+  }
+}

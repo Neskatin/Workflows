@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<xliff version="1.2" xmlns="urn:oasis:names:tc:xliff:document:1.2">
+  <file source-language="en-US" target-language="de-CH" datatype="plaintext" original="ng2.template">
+    <body>
+      <trans-unit id="app.greeting" datatype="html">
+        <source> Hello, <x id="INTERPOLATION" equiv-text="{{ title() }}"/> </source>
+        <target> Hallo, <x id="INTERPOLATION" equiv-text="{{ title() }}"/> </target>
+        <context-group purpose="location">
+          <context context-type="sourcefile">projects/sample-app/src/app/app.html</context>
+          <context context-type="linenumber">247,249</context>
+        </context-group>
+        <note priority="1" from="description">Main greeting shown on the sample app landing screen</note>
+        <note priority="1" from="meaning">App greeting</note>
+      </trans-unit>
+      <trans-unit id="app.running" datatype="html">
+        <source> Congratulations! Your app is running. 🎉 </source>
+        <target> Gratulation! Deine App laeuft. 🎉 </target>
+        <context-group purpose="location">
+          <context context-type="sourcefile">projects/sample-app/src/app/app.html</context>
+          <context context-type="linenumber">250,253</context>
+        </context-group>
+        <note priority="1" from="description">Confirms that the sample app started correctly</note>
+        <note priority="1" from="meaning">App running message</note>
+      </trans-unit>
+    </body>
+  </file>
+</xliff>

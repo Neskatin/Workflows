@@ -1,0 +1,73 @@
+{
+  "name": "angular-pipeline-sample",
+  "version": "0.0.0",
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve",
+    "build": "npm run build:sample-app && npm run build:sample-lib",
+    "build:sample-app": "ng build sample-app",
+    "build:sample-lib": "ng build sample-lib",
+    "watch": "ng build sample-app --watch --configuration development",
+    "serve:ssr:sample-app": "node dist/sample-app/server/server.mjs",
+    "test": "npm run test:sample-app && npm run test:sample-lib",
+    "test:sample-app": "ng test sample-app --watch=false --coverage --coverage-reporters=cobertura --reporters=junit --output-file=junit-sample-app.xml",
+    "test:sample-lib": "ng test sample-lib --watch=false --coverage --coverage-reporters=cobertura --reporters=junit --output-file=junit-sample-lib.xml",
+    "test:watch": "npm run test:watch:sample-app & npm run test:watch:sample-lib & wait",
+    "test:watch:sample-app": "ng test sample-app --watch",
+    "test:watch:sample-lib": "ng test sample-lib --watch",
+    "license": "license-checker-rseidelsohn --production --limitAttributes licenses --onlyAllow 'UNKNOWN;UNLICENSED;MIT;0BSD;BSD-2-Clause;BSD-3-Clause;Apache-2.0;ISC;BlueOak-1.0.0;Python-2.0;CC0-1.0;Unlicense;Zlib;CC-BY-4.0'",
+    "i18n": "npm run i18n:sample-app",
+    "i18n:sample-app": "ng extract-i18n sample-app --output-path=dist/i18n-check --out-file=messages.xlf && diff -u projects/sample-app/src/locale/messages.xlf dist/i18n-check/messages.xlf && node tools/check-i18n.mjs projects/sample-app/src/locale/messages.xlf projects/sample-app/src/locale/messages.de-CH.xlf",
+    "i18n:extract": "npm run i18n:extract:sample-app",
+    "i18n:extract:sample-app": "ng extract-i18n sample-app --output-path=projects/sample-app/src/locale --out-file=messages.xlf",
+    "lint": "npm run lint:prettier && npm run lint:oxlint",
+    "lint:fix": "npm run lint:prettier:fix && npm run lint:oxlint:fix",
+    "lint:oxlint": "oxlint projects/sample-app/src projects/sample-lib/src",
+    "lint:oxlint:fix": "oxlint projects/sample-app/src projects/sample-lib/src --fix",
+    "lint:prettier": "prettier --check \"projects/**/*.{ts,html,scss,json,md}\" \"*.json\"",
+    "lint:prettier:fix": "prettier --write \"projects/**/*.{ts,html,scss,json,md}\" \"*.json\""
+  },
+  "prettier": {
+    "printWidth": 100,
+    "singleQuote": true,
+    "overrides": [
+      {
+        "files": "*.html",
+        "options": {
+          "parser": "angular"
+        }
+      }
+    ]
+  },
+  "private": true,
+  "packageManager": "npm@10.9.4",
+  "dependencies": {
+    "@angular/common": "^21.1.0",
+    "@angular/compiler": "^21.1.0",
+    "@angular/core": "^21.1.0",
+    "@angular/forms": "^21.1.0",
+    "@angular/localize": "^21.2.11",
+    "@angular/platform-browser": "^21.1.0",
+    "@angular/platform-server": "^21.1.0",
+    "@angular/router": "^21.1.0",
+    "@angular/ssr": "^21.2.3",
+    "express": "^5.1.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.3.0"
+  },
+  "devDependencies": {
+    "@angular/build": "^21.2.3",
+    "@angular/cli": "^21.1.1",
+    "@angular/compiler-cli": "^21.1.0",
+    "@types/express": "^5.0.1",
+    "@types/node": "^20.17.19",
+    "@vitest/coverage-v8": "^4.1.5",
+    "jsdom": "^28.0.0",
+    "license-checker-rseidelsohn": "^4.4.2",
+    "ng-packagr": "^21.2.0",
+    "oxlint": "^1.62.0",
+    "prettier": "^3.8.3",
+    "typescript": "~5.9.2",
+    "vitest": "^4.0.8"
+  }
+}

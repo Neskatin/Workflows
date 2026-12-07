@@ -1,0 +1,252 @@
+# =============================================================================
+# Workflow: deploy-run-version-check.yml
+#
+# Purpose:
+#   Verifies that a deployed application reports the expected version
+#   before running downstream jobs (e.g. e2e tests). Fails the job if the
+#   deployed version does not match the expected version.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, curl, jq)
+#
+# Features:
+#   - Two retrieval modes: 'api' and 'file'
+#     - api:  Calls an HTTP endpoint and reads the version from the response
+#             (plain text or extracted from JSON via a jq expression)
+#     - file: Downloads a JSON file from a URL and extracts the version
+#             using a jq expression
+#   - Fails the job when the deployed version does not match the expected version
+#   - Supports optional retry logic for services that are still starting up
+#
+# Inputs:
+#   - expectedVersion  — The version string to match against
+#   - versionUrl       — URL to retrieve the deployed version from
+#   - mode             — Retrieval mode: 'api' or 'file'
+#   - jqExpression     — jq expression to extract the version from JSON response
+#   - retryCount       — Number of retries before failing
+#   - retryDelay       — Seconds to wait between retries
+#   - environment
+#   - runsOn
+#
+# Usage:
+#   jobs:
+#     check_version:
+#       needs: [version, deploy]
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-version-check.yml@v2
+#       with:
+#         expectedVersion: ${{ needs.version.outputs.VERSION_SEMVER }}
+#         versionUrl: 'https://my-app.example.com/api/version'
+#         mode: api
+#         jqExpression: '.Version.SemVer'
+#
+#   # Plain text API (version returned as-is): leave jqExpression empty.
+#   # JSON file on server (e.g. version.json served by SPA): mode: file
+# =============================================================================
+
+name: Deploy - Check Deployed Version
+
+on:
+  workflow_call:
+    inputs:
+      # Expected version to compare against the deployed version
+      expectedVersion:
+        description: "Expected version"
+        type: string
+        required: true
+
+      # URL to retrieve the deployed version from
+      # For mode 'api': the API endpoint (e.g. https://my-app.example.com/api/version)
+      # For mode 'file': the URL to a JSON file (e.g. https://my-app.example.com/version.json)
+      versionUrl:
+        description: "URL to retrieve the deployed version"
+        type: string
+        required: true
+
+      # Retrieval mode: 'api' or 'file'
+      mode:
+        description: "Version retrieval mode: api or file"
+        type: string
+        default: "api"
+
+      # jq expression to extract the version from a JSON response.
+      # Leave empty for plain text responses (mode: api only).
+      # Examples: '.Version.SemVer', '.Version.Core', '.version'
+      jqExpression:
+        description: "jq expression to extract version from JSON"
+        type: string
+        default: ""
+
+      # Number of retry attempts before failing
+      retryCount:
+        description: "Number of retries"
+        type: number
+        default: 3
+
+      # Seconds to wait between retries
+      retryDelay:
+        description: "Seconds between retries"
+        type: number
+        default: 10
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+jobs:
+  job_check_version:
+    name: "Check Deployed Version"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      EXPECTED_VERSION: ${{ inputs.expectedVersion }}
+      VERSION_URL: ${{ inputs.versionUrl }}
+      MODE: ${{ inputs.mode }}
+      JQ_EXPRESSION: ${{ inputs.jqExpression }}
+      RETRY_COUNT: ${{ inputs.retryCount }}
+      RETRY_DELAY: ${{ inputs.retryDelay }}
+
+    steps:
+      # ------------------------------------------------------------
+      # Validate Inputs
+      # ------------------------------------------------------------
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+
+          error=0
+
+          if [ -z "$EXPECTED_VERSION" ]; then
+            echo "::error::expectedVersion input is required."
+            error=1
+          fi
+
+          if [ -z "$VERSION_URL" ]; then
+            echo "::error::versionUrl input is required."
+            error=1
+          fi
+
+          case "$MODE" in
+            api|file) ;;
+            *) echo "::error::Invalid mode '$MODE'. Supported values: api, file."; error=1 ;;
+          esac
+
+          if [ "$MODE" = "file" ] && [ -z "$JQ_EXPRESSION" ]; then
+            echo "::error::jqExpression is required when mode is 'file'."
+            error=1
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
+
+          echo "Expected version: $EXPECTED_VERSION"
+          echo "Version URL:      $VERSION_URL"
+          echo "Mode:             $MODE"
+          echo "jq expression:    ${JQ_EXPRESSION:-(raw text)}"
+          echo "Retry count:      $RETRY_COUNT"
+          echo "Retry delay:      ${RETRY_DELAY}s"
+
+      # ------------------------------------------------------------
+      # Retrieve and Compare Version
+      # Fetches the deployed version from the configured URL and
+      # compares it against the expected version.
+      # Retries on failure with configurable count and delay.
+      # ------------------------------------------------------------
+      - name: Retrieve and compare deployed version
+        run: |
+          set -euo pipefail
+
+          ATTEMPT=0
+          MAX_ATTEMPTS=$((RETRY_COUNT + 1))
+          DEPLOYED_VERSION=""
+
+          retry_or_fail() {
+            local warning="$1" failure="$2"
+            echo "::warning::$warning (attempt $ATTEMPT/$MAX_ATTEMPTS)"
+            if [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; then
+              echo "Retrying in ${RETRY_DELAY}s..."
+              sleep "$RETRY_DELAY"
+              return 0
+            fi
+            echo "::error::$failure"
+            exit 1
+          }
+
+          while [ "$ATTEMPT" -lt "$MAX_ATTEMPTS" ]; do
+            ATTEMPT=$((ATTEMPT + 1))
+            echo ""
+            echo "=============================================================================="
+            echo "Attempt $ATTEMPT of $MAX_ATTEMPTS"
+            echo "=============================================================================="
+
+            # Fetch response from URL
+            if ! HTTP_RESPONSE=$(curl -s -w "\n%{http_code}" --max-time 30 "$VERSION_URL" 2>&1); then
+              retry_or_fail "Request to $VERSION_URL failed" "All attempts to reach $VERSION_URL have failed."
+              continue
+            fi
+
+            # Split response body and HTTP status code
+            HTTP_STATUS=$(echo "$HTTP_RESPONSE" | tail -n1)
+            RESPONSE_BODY=$(echo "$HTTP_RESPONSE" | sed '$d')
+
+            echo "HTTP Status: $HTTP_STATUS"
+
+            if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+              retry_or_fail "Received HTTP $HTTP_STATUS" "All attempts returned non-success HTTP status."
+              continue
+            fi
+
+            # Extract version based on mode
+            if [ -n "$JQ_EXPRESSION" ]; then
+              echo "Parsing JSON response with jq expression: $JQ_EXPRESSION"
+              if ! DEPLOYED_VERSION=$(echo "$RESPONSE_BODY" | jq -r "$JQ_EXPRESSION" 2>&1); then
+                retry_or_fail "Failed to parse JSON response" "Failed to extract version from the JSON response."
+                continue
+              fi
+            else
+              echo "Reading plain text response"
+              DEPLOYED_VERSION=$(echo "$RESPONSE_BODY" | tr -d '[:space:]')
+            fi
+
+            # Validate that we got a non-empty version
+            if [ -z "$DEPLOYED_VERSION" ] || [ "$DEPLOYED_VERSION" = "null" ]; then
+              retry_or_fail "Extracted version is empty or null" "Could not extract a valid version from the response."
+              continue
+            fi
+
+            # Version retrieved successfully — break out of retry loop
+            break
+          done
+
+          # Compare versions
+          echo ""
+          echo "=============================================================================="
+          echo "Version Comparison"
+          echo "=============================================================================="
+          echo "Expected version: $EXPECTED_VERSION"
+          echo "Deployed version: $DEPLOYED_VERSION"
+          echo "=============================================================================="
+
+          if [ "$DEPLOYED_VERSION" = "$EXPECTED_VERSION" ]; then
+            echo ""
+            echo "Version check PASSED — deployed version matches expected version."
+          else
+            echo ""
+            echo "::error::Version check FAILED — deployed version '$DEPLOYED_VERSION' does not match expected version '$EXPECTED_VERSION'."
+            exit 1
+          fi

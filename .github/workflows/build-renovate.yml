@@ -1,0 +1,357 @@
+# =============================================================================
+# Workflow: build-renovate.yml
+#
+# Purpose:
+#   Runs self-hosted Renovate for the current GitHub repository.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, curl)
+#
+# Features:
+#   - Runs Renovate with a configurable Node.js version and package manager
+#   - Uses the GitHub platform and targets only the current repository
+#   - Supports a repository-level Renovate config file such as renovate.json
+#   - Authenticates GitHub Packages (NuGet, npm, ghcr.io) lookups with the Renovate token
+#
+# Inputs:
+#   - nodeVersion
+#   - packageManager (pnpm | npm | yarn | bun)
+#   - renovateVersion
+#   - configFileNames
+#   - onboarding
+#   - requireConfig
+#   - logLevel
+#   - gitUserName
+#   - gitUserEmail
+#   - runsOn
+#
+# Secrets:
+#   - token (optional) — Token used by Renovate. Defaults to GITHUB_TOKEN.
+#     Use a GitHub App token or fine-grained PAT if Renovate PRs should
+#     trigger other workflows or update files under .github/workflows,
+#     because pushes and PRs created with GITHUB_TOKEN do not trigger workflows.
+#
+# Required permissions (on the calling job when using GITHUB_TOKEN):
+#   contents: write, pull-requests: write, issues: write, packages: read
+#
+# Usage:
+#   on:
+#     schedule:
+#       - cron: '0 3 * * *'
+#     workflow_dispatch:
+#
+#   jobs:
+#     renovate:
+#       permissions:
+#         contents: write
+#         pull-requests: write
+#         issues: write
+#         packages: read
+#       uses: Neskatin/Workflows/.github/workflows/build-renovate.yml@v2
+#       with:
+#         nodeVersion: '22.x'
+#         packageManager: 'npm'
+#         renovateVersion: 'latest'
+#         configFileNames: 'renovate.json'
+#         onboarding: false
+#         requireConfig: 'required'
+#         logLevel: 'info'
+#       secrets:
+#         token: ${{ secrets.RENOVATE_TOKEN }}
+# =============================================================================
+
+name: Build - Renovate
+
+on:
+  workflow_call:
+    inputs:
+      # Node.js version used to run Renovate
+      nodeVersion:
+        description: "Node.js version"
+        type: string
+        default: "22.x"
+
+      # Package manager to use for executing Renovate.
+      # Ignored when package.json contains a packageManager field.
+      # Supported values: pnpm, npm, yarn, bun
+      packageManager:
+        description: "Package manager: pnpm, npm, yarn, or bun"
+        type: string
+        default: "npm"
+
+      # Renovate package version to execute with the resolved package manager
+      renovateVersion:
+        description: "Renovate version"
+        type: string
+        default: "latest"
+
+      # Repository-level Renovate config file names.
+      # Use a comma-separated value for multiple names, e.g. 'renovate.json,.github/renovate.json'
+      configFileNames:
+        description: "Repository Renovate config file names (comma-separated)"
+        type: string
+        default: "renovate.json"
+
+      # Create an onboarding PR when no repository config exists.
+      # Set requireConfig to 'ignored' if onboarding should be used without an existing config.
+      onboarding:
+        description: "Enable Renovate onboarding"
+        type: boolean
+        default: false
+
+      # Renovate requireConfig behavior: required, optional, or ignored.
+      requireConfig:
+        description: "Require repository Renovate config: required, optional, or ignored"
+        type: string
+        default: "required"
+
+      # Renovate log level: fatal, error, warn, info, debug, trace
+      logLevel:
+        description: "Renovate log level"
+        type: string
+        default: "info"
+
+      # Git commit user name used by Renovate
+      gitUserName:
+        description: "Git user name"
+        type: string
+        default: "Renovate Bot"
+
+      # Git commit user email used by Renovate
+      gitUserEmail:
+        description: "Git user email"
+        type: string
+        default: "renovate@securehive.local"
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Token used by Renovate (GitHub App token or PAT recommended)
+      token:
+        description: "Renovate token (defaults to GITHUB_TOKEN)"
+        required: false
+
+jobs:
+  job_run_renovate:
+    name: "Renovate: Run"
+    runs-on: ${{ inputs.runsOn }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # ------------------------------------------------------------
+      # Validate Inputs
+      # ------------------------------------------------------------
+      - name: Validate inputs
+        env:
+          PACKAGE_MANAGER: ${{ inputs.packageManager }}
+          REQUIRE_CONFIG: ${{ inputs.requireConfig }}
+          LOG_LEVEL: ${{ inputs.logLevel }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.token != '' }}
+        run: |
+          set -euo pipefail
+
+          error=0
+          case "$PACKAGE_MANAGER" in pnpm|npm|yarn|bun) ;; *) echo "::error::Invalid packageManager '$PACKAGE_MANAGER'."; error=1 ;; esac
+          case "$REQUIRE_CONFIG" in required|optional|ignored) ;; *) echo "::error::Invalid requireConfig '$REQUIRE_CONFIG'."; error=1 ;; esac
+          case "$LOG_LEVEL" in fatal|error|warn|info|debug|trace) ;; *) echo "::error::Invalid logLevel '$LOG_LEVEL'."; error=1 ;; esac
+          [ "$error" -eq 0 ] || exit 1
+
+          if [ "$HAS_CUSTOM_TOKEN" != "true" ]; then
+            echo "::warning::Renovate runs with GITHUB_TOKEN. Its PRs will not trigger other workflows and it cannot update .github/workflows files. Pass a GitHub App token or PAT as the 'token' secret to avoid this."
+          fi
+
+      # ------------------------------------------------------------
+      # Checkout Source
+      # Required so the package manager can be resolved from package.json.
+      # ------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # ------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.nodeVersion }}
+          package-manager-cache: false
+
+      # ------------------------------------------------------------
+      # Resolve Package Manager
+      # Uses package.json packageManager when present; otherwise falls
+      # back to the packageManager input.
+      # ------------------------------------------------------------
+      - name: Resolve package manager
+        env:
+          PACKAGE_MANAGER: ${{ inputs.packageManager }}
+        run: |
+          set -euo pipefail
+
+          PACKAGE_JSON="$GITHUB_WORKSPACE/package.json"
+          RESOLVED_SPEC=""
+
+          if [ -f "$PACKAGE_JSON" ]; then
+            RESOLVED_SPEC=$(jq -r '.packageManager // ""' "$PACKAGE_JSON")
+          fi
+
+          if [ -n "$RESOLVED_SPEC" ]; then
+            RESOLVED_MANAGER="${RESOLVED_SPEC%%@*}"
+            echo "Resolved package manager from package.json: $RESOLVED_SPEC"
+            echo "packageManager input ignored: $PACKAGE_MANAGER"
+          else
+            RESOLVED_MANAGER="$PACKAGE_MANAGER"
+            RESOLVED_SPEC="$PACKAGE_MANAGER"
+            echo "No packageManager field found in package.json. Using input: $RESOLVED_MANAGER"
+          fi
+
+          case "$RESOLVED_MANAGER" in
+            pnpm)
+              if [ "$RESOLVED_SPEC" = "pnpm" ]; then RESOLVED_SPEC="pnpm@latest"; fi
+              ;;
+            yarn)
+              if [ "$RESOLVED_SPEC" = "yarn" ]; then RESOLVED_SPEC="yarn@stable"; fi
+              ;;
+            npm|bun) ;;
+            *)
+              echo "::error::Unsupported package manager: $RESOLVED_MANAGER"
+              echo "Supported values: pnpm, npm, yarn, bun"
+              exit 1
+              ;;
+          esac
+
+          echo "PKG_MANAGER=$RESOLVED_MANAGER" >> "$GITHUB_ENV"
+          echo "PKG_MANAGER_SPEC=$RESOLVED_SPEC" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Setup Package Manager
+      # Installs and activates the resolved package manager.
+      # ------------------------------------------------------------
+      - name: Setup package manager
+        run: |
+          set -euo pipefail
+
+          ensure_corepack() {
+            if ! command -v corepack >/dev/null 2>&1; then
+              echo "corepack is not bundled with this Node.js version — installing it"
+              npm install -g corepack
+            fi
+            corepack enable
+          }
+
+          case "$PKG_MANAGER" in
+            pnpm)
+              ensure_corepack
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              pnpm --version
+              ;;
+            npm)
+              if [ "$PKG_MANAGER_SPEC" != "npm" ]; then
+                npm install -g "$PKG_MANAGER_SPEC"
+              else
+                echo "npm is bundled with Node.js; verifying installation"
+              fi
+              npm --version
+              ;;
+            yarn)
+              ensure_corepack
+              corepack prepare "$PKG_MANAGER_SPEC" --activate
+              yarn --version
+              ;;
+            bun)
+              curl -fsSL https://bun.sh/install | bash
+              export BUN_INSTALL="$HOME/.bun"
+              export PATH="$BUN_INSTALL/bin:$PATH"
+              echo "$BUN_INSTALL/bin" >> "$GITHUB_PATH"
+              bun --version
+              ;;
+            *)
+              echo "::error::Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Create Renovate Bot/Admin Config
+      # ------------------------------------------------------------
+      - name: Create Renovate config
+        run: |
+          set -euo pipefail
+
+          CONFIG_PATH="$RUNNER_TEMP/renovate.config.js"
+
+          cat > "$CONFIG_PATH" <<'EOF'
+          const owner = process.env.GITHUB_REPOSITORY_OWNER.toLowerCase();
+          const token = process.env.RENOVATE_TOKEN;
+
+          module.exports = {
+            platform: 'github',
+            endpoint: `${process.env.GITHUB_API_URL}/`,
+            onboarding: process.env.RENOVATE_ONBOARDING === 'true',
+            requireConfig: process.env.RENOVATE_REQUIRE_CONFIG,
+            configFileNames: process.env.RENOVATE_CONFIG_FILE_NAMES.split(',').map((name) => name.trim()).filter(Boolean),
+            repositories: [process.env.GITHUB_REPOSITORY],
+            gitAuthor: `${process.env.GIT_USER_NAME} <${process.env.GIT_USER_EMAIL}>`,
+            hostRules: [
+              {
+                hostType: 'nuget',
+                matchHost: `https://nuget.pkg.github.com/${owner}/`,
+                username: process.env.GITHUB_ACTOR,
+                password: token,
+              },
+              {
+                hostType: 'npm',
+                matchHost: 'https://npm.pkg.github.com/',
+                token,
+              },
+              {
+                hostType: 'docker',
+                matchHost: 'ghcr.io',
+                username: process.env.GITHUB_ACTOR,
+                password: token,
+              },
+            ],
+          };
+          EOF
+
+          echo "RENOVATE_CONFIG_FILE=$CONFIG_PATH" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # Run Renovate
+      # ------------------------------------------------------------
+      - name: Run Renovate
+        env:
+          GIT_USER_EMAIL: ${{ inputs.gitUserEmail }}
+          GIT_USER_NAME: ${{ inputs.gitUserName }}
+          RENOVATE_ONBOARDING: ${{ inputs.onboarding }}
+          RENOVATE_REQUIRE_CONFIG: ${{ inputs.requireConfig }}
+          RENOVATE_CONFIG_FILE_NAMES: ${{ inputs.configFileNames }}
+          RENOVATE_TOKEN: ${{ secrets.token || github.token }}
+          RENOVATE_VERSION: ${{ inputs.renovateVersion }}
+          LOG_LEVEL: ${{ inputs.logLevel }}
+        run: |
+          set -euo pipefail
+
+          git config --global user.email "$GIT_USER_EMAIL"
+          git config --global user.name "$GIT_USER_NAME"
+
+          case "$PKG_MANAGER" in
+            pnpm) pnpm dlx "renovate@$RENOVATE_VERSION" ;;
+            npm)  npx --yes "renovate@$RENOVATE_VERSION" ;;
+            yarn) yarn dlx "renovate@$RENOVATE_VERSION" ;;
+            bun)  bunx "renovate@$RENOVATE_VERSION" ;;
+            *)
+              echo "::error::Unsupported package manager: $PKG_MANAGER"
+              exit 1
+              ;;
+          esac

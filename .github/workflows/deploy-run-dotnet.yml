@@ -1,0 +1,168 @@
+# =============================================================================
+# Workflow: deploy-run-dotnet.yml
+#
+# Purpose:
+#   Downloads a published .NET console app artifact from a previous build
+#   job and runs it with configurable arguments.
+#   No repository checkout is performed.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash)
+#
+# Features:
+#   - Downloads the standard build artifact from a prior job of the same run
+#   - Validates the console app DLL exists before running
+#   - Runs a .NET console app with configurable arguments
+#
+# Inputs:
+#   - artifactName
+#   - projectName
+#   - arguments
+#   - dotnetVersion
+#   - environment
+#   - runsOn
+#
+# Usage:
+#   jobs:
+#     migrate:
+#       needs: build
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-dotnet.yml@v2
+#       with:
+#         artifactName: 'dotnet_ci'
+#         projectName: 'MyConsoleApp'
+#         arguments: '--migrate --seed'
+#         dotnetVersion: ${{ needs.build.outputs.dotnetVersion }}
+# =============================================================================
+
+name: Deploy - Run .NET Command
+
+on:
+  workflow_call:
+    inputs:
+      # Artifact name to download (from a previous build job)
+      artifactName:
+        description: "Artifact name containing the published console app"
+        type: string
+        default: "dotnet"
+
+      # Name of the project folder inside the artifact (matches the project directory name)
+      projectName:
+        description: "Name of the console app project"
+        type: string
+        required: true
+
+      # Arguments to pass to the console app
+      arguments:
+        description: "Arguments for the console app"
+        type: string
+        default: ""
+
+      # .NET SDK version to install (this job has no repository checkout)
+      dotnetVersion:
+        description: ".NET SDK version"
+        type: string
+        default: "8.x"
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+jobs:
+  job_run_dotnet_command:
+    name: "DotNet: Run Command"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      ARTIFACT_DIR: ${{ github.workspace }}/artifact
+      PROJECT_NAME: ${{ inputs.projectName }}
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+    steps:
+      # ------------------------------------------------------------
+      # Download Build Artifact
+      # ------------------------------------------------------------
+      - name: Download artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ env.ARTIFACT_DIR }}
+
+      # ------------------------------------------------------------
+      # List Downloaded Artifact Contents
+      # ------------------------------------------------------------
+      - name: List downloaded artifact contents
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded Artifact Contents"
+          echo "=============================================================================="
+          ls -lhR "$ARTIFACT_DIR"
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Validate Console App DLL Exists
+      # ------------------------------------------------------------
+      - name: Validate console app exists
+        run: |
+          set -euo pipefail
+
+          DLL_PATH="$ARTIFACT_DIR/${PROJECT_NAME}/${PROJECT_NAME}.dll"
+
+          if [ ! -f "$DLL_PATH" ]; then
+            echo "::error::Console app DLL not found at: $DLL_PATH"
+            exit 1
+          fi
+
+          echo "Found console app DLL: $DLL_PATH"
+
+      # ------------------------------------------------------------
+      # Setup .NET SDK
+      # ------------------------------------------------------------
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ inputs.dotnetVersion }}
+
+      # ------------------------------------------------------------
+      # Run Console App Command
+      # ------------------------------------------------------------
+      - name: Run console app
+        env:
+          ARGUMENTS: ${{ inputs.arguments }}
+        run: |
+          set -euo pipefail
+
+          DLL_PATH="$ARTIFACT_DIR/${PROJECT_NAME}/${PROJECT_NAME}.dll"
+
+          echo "=============================================================================="
+          echo "Running Console App"
+          echo "=============================================================================="
+          echo "Project:   ${PROJECT_NAME}"
+          echo "DLL:       ${DLL_PATH}"
+          echo "Arguments: ${ARGUMENTS}"
+          echo "=============================================================================="
+
+          # shellcheck disable=SC2086 # arguments are intentionally word-split
+          dotnet "$DLL_PATH" $ARGUMENTS
+
+          echo ""
+          echo "=============================================================================="
+          echo "Command completed successfully"
+          echo "=============================================================================="

@@ -1,0 +1,257 @@
+# =============================================================================
+# Workflow: publish-nuget-github.yml
+#
+# Purpose:
+#   Downloads NuGet package artifacts from a previous build job and
+#   publishes them to the GitHub Packages NuGet registry.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash)
+#
+# Features:
+#   - Downloads NuGet packages from a prior job of the same workflow run
+#   - Validates package presence before publishing
+#   - Publishes .nupkg packages to https://nuget.pkg.github.com/<owner>/index.json
+#   - Supports skipping duplicate packages
+#   - Optional GitHub environment for approvals and deployment history
+#
+# Notes:
+#   - GitHub Packages does not host symbol packages (.snupkg). They stay in the
+#     workflow artifact and are reported as skipped. Prefer embedded symbols
+#     (<DebugType>embedded</DebugType>) or Source Link for debugging.
+#   - The calling job must grant `packages: write` and `contents: read`.
+#
+# Inputs:
+#   - artifactName
+#   - skipDuplicate
+#   - owner
+#   - dotnetVersion
+#   - environment
+#   - runsOn
+#
+# Secrets:
+#   - token (optional) — token with write:packages. Defaults to GITHUB_TOKEN.
+#
+# Usage:
+#   jobs:
+#     publish_nuget:
+#       needs: build
+#       permissions:
+#         contents: read
+#         packages: write
+#       uses: Neskatin/Workflows/.github/workflows/publish-nuget-github.yml@v2
+#       with:
+#         artifactName: 'nuget-packages_ci'
+#         skipDuplicate: true
+#         dotnetVersion: ${{ needs.build.outputs.dotnetVersion }}
+# =============================================================================
+
+name: Publish - NuGet to GitHub Packages
+
+on:
+  workflow_call:
+    inputs:
+      # Artifact name to download (from a previous build job)
+      artifactName:
+        description: "Artifact name containing NuGet packages"
+        type: string
+        default: "nuget-packages"
+
+      # Enable/disable skipping duplicate packages
+      skipDuplicate:
+        description: "Skip pushing duplicate packages"
+        type: boolean
+        default: true
+
+      # GitHub Packages owner (user or organization). Empty uses the repository owner.
+      owner:
+        description: "GitHub Packages owner (defaults to repository owner)"
+        type: string
+        default: ""
+
+      # .NET SDK version to install (this job has no repository checkout)
+      dotnetVersion:
+        description: ".NET SDK version"
+        type: string
+        default: "8.x"
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Optional token with write:packages
+      token:
+        description: "Token for GitHub Packages (defaults to GITHUB_TOKEN)"
+        required: false
+
+jobs:
+  job_publish_nuget:
+    name: "NuGet: Publish to GitHub Packages"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    permissions:
+      contents: read
+      packages: write
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      PACKAGES_DIR: ${{ github.workspace }}/packages
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+    steps:
+      # ------------------------------------------------------------
+      # Download NuGet Package Artifacts
+      # ------------------------------------------------------------
+      - name: Download NuGet packages
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifactName }}
+          path: ${{ env.PACKAGES_DIR }}
+
+      # ------------------------------------------------------------
+      # Resolve Feed
+      # ------------------------------------------------------------
+      - name: Resolve feed
+        env:
+          OWNER_INPUT: ${{ inputs.owner }}
+        run: |
+          set -euo pipefail
+
+          OWNER="${OWNER_INPUT:-$GITHUB_REPOSITORY_OWNER}"
+          OWNER=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
+          FEED_URL="https://nuget.pkg.github.com/${OWNER}/index.json"
+
+          echo "Resolved owner:     $OWNER"
+          echo "Resolved feed URL:  $FEED_URL"
+          echo "RESOLVED_OWNER=$OWNER" >> "$GITHUB_ENV"
+          echo "RESOLVED_FEED_URL=$FEED_URL" >> "$GITHUB_ENV"
+
+      # ------------------------------------------------------------
+      # List Downloaded Packages
+      # ------------------------------------------------------------
+      - name: List downloaded packages
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded NuGet Packages"
+          echo "=============================================================================="
+          find "$PACKAGES_DIR" \( -name "*.nupkg" -o -name "*.snupkg" \) -type f | while read -r package; do
+            echo "Package: $(basename "$package")"
+            echo "   Size: $(du -h "$package" | cut -f1)"
+          done
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Validate Package Count
+      # ------------------------------------------------------------
+      - name: Validate packages exist
+        run: |
+          set -euo pipefail
+
+          PACKAGE_COUNT=$(find "$PACKAGES_DIR" -name "*.nupkg" -type f | wc -l)
+
+          if [ "$PACKAGE_COUNT" -eq 0 ]; then
+            echo "::error::No NuGet packages found to publish"
+            exit 1
+          fi
+
+          echo "Found $PACKAGE_COUNT NuGet package(s) to publish"
+
+      # ------------------------------------------------------------
+      # Setup .NET SDK
+      # ------------------------------------------------------------
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ inputs.dotnetVersion }}
+
+      # ------------------------------------------------------------
+      # Publish Packages to GitHub Packages
+      # ------------------------------------------------------------
+      - name: Publish packages to GitHub Packages
+        env:
+          NUGET_API_KEY: ${{ secrets.token || github.token }}
+          SKIP_DUPLICATE: ${{ inputs.skipDuplicate }}
+        run: |
+          set -euo pipefail
+
+          echo "Publishing NuGet packages to GitHub Packages..."
+
+          PUSH_ARGS=(--source "$RESOLVED_FEED_URL" --api-key "$NUGET_API_KEY")
+          if [ "$SKIP_DUPLICATE" = "true" ]; then
+            PUSH_ARGS+=(--skip-duplicate)
+          fi
+
+          while IFS= read -r package; do
+            PACKAGE_NAME=$(basename "$package")
+            echo ""
+            echo "Publishing: $PACKAGE_NAME"
+            dotnet nuget push "$package" "${PUSH_ARGS[@]}"
+            echo "Successfully published: $PACKAGE_NAME"
+          done < <(find "$PACKAGES_DIR" -name "*.nupkg" -type f | sort)
+
+          echo ""
+          echo "=============================================================================="
+          echo "Package publishing complete"
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Report Symbol Packages (not supported by GitHub Packages)
+      # ------------------------------------------------------------
+      - name: Report symbol packages
+        run: |
+          set -euo pipefail
+
+          SYMBOL_COUNT=$(find "$PACKAGES_DIR" -name "*.snupkg" -type f | wc -l)
+
+          if [ "$SYMBOL_COUNT" -eq 0 ]; then
+            echo "No symbol packages found."
+            exit 0
+          fi
+
+          echo "::notice::$SYMBOL_COUNT symbol package(s) (.snupkg) skipped — GitHub Packages does not host symbol packages. They remain available in the '${{ inputs.artifactName }}' workflow artifact."
+
+      # ------------------------------------------------------------
+      # Display Published Package Information
+      # ------------------------------------------------------------
+      - name: Display package information
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## Published NuGet packages"
+            echo ""
+            find "$PACKAGES_DIR" -name "*.nupkg" -type f | sort | while read -r package; do
+              echo "- \`$(basename "$package")\`"
+            done
+            echo ""
+            echo "Feed: \`$RESOLVED_FEED_URL\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo ""
+          echo "=============================================================================="
+          echo "Published Packages"
+          echo "=============================================================================="
+          echo "View your packages on GitHub:"
+          echo "${GITHUB_SERVER_URL}/${RESOLVED_OWNER}?tab=packages&repo_name=${GITHUB_REPOSITORY#*/}"
+          echo ""
+          echo "To consume these packages, add this source to your NuGet.config:"
+          echo "<add key=\"github\" value=\"$RESOLVED_FEED_URL\" />"
+          echo "=============================================================================="

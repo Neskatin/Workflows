@@ -1,0 +1,1072 @@
+# =============================================================================
+# Workflow: build-dotnet.yml
+#
+# Purpose:
+#   Builds, lints, tests, and publishes .NET projects.
+#   Supports both traditional .sln and new .slnx solution file formats.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, jq, zip, docker for container targets)
+#
+# Features:
+#   - Authenticates GitHub Packages NuGet sources declared in NuGet.config
+#   - Runs linting and license validation
+#   - Runs unit tests (VSTest or Microsoft Testing Platform) with coverage
+#   - Uploads TRX results/coverage and writes a job summary
+#   - Downloads and copies optional pre-build artifacts
+#   - Publishes build artifacts (standard, zip, docker, nuget, efbundle)
+#   - Supports multiple publish targets per run
+#   - NuGet vulnerability audit during restore
+#   - Stamps compiled assemblies with version values when a version is supplied
+#
+# Inputs:
+#   - rootDirectory
+#   - lint
+#   - test
+#   - testRunner (vstest, mtp)
+#   - nugetLockFile
+#   - nugetAuditEnabled / nugetAuditMode / nugetAuditFailBuild / nugetAuditLevel
+#   - preBuildArtifacts (JSON list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
+#   - publishTargets (JSON list of { projects, mode, includeSymbols?, startupProject?, context?, framework?, runtime?, selfContained?, noBuild?, outputName? })
+#   - publishArtifacts
+#   - version (JSON from build-version.yml `json` output; required when uploading artifacts)
+#   - artifactSuffix
+#   - runsOn
+#
+# Secrets:
+#   - packagesToken (optional) — token with read:packages for GitHub Packages
+#     owned by other accounts. Defaults to the workflow GITHUB_TOKEN.
+#
+# Outputs:
+#   - dotnetVersion — Resolved .NET SDK version
+#
+# Artifacts (when publishArtifacts is true):
+#   - dotnet${artifactSuffix}, zip${artifactSuffix}, nuget-packages${artifactSuffix},
+#     efbundle${artifactSuffix}, docker${artifactSuffix}, test-results${artifactSuffix}
+#
+# Usage:
+#   jobs:
+#     build:
+#       needs: version
+#       uses: Neskatin/Workflows/.github/workflows/build-dotnet.yml@v2
+#       with:
+#         rootDirectory: '.'
+#         lint: true
+#         test: true
+#         testRunner: vstest
+#         nugetLockFile: true
+#         preBuildArtifacts: >-
+#           [{"artifactName": "shared-config", "sourcePath": "appsettings",
+#             "targetPath": "src/MyApi", "contents": "**/*.json"}]
+#         publishTargets: >-
+#           [
+#             {"projects": "src/MyApi/*.csproj", "mode": "standard"},
+#             {"projects": "src/MyApi/*.csproj", "mode": "zip"},
+#             {"projects": "src/MyLib/*.csproj", "mode": "nuget", "includeSymbols": true},
+#             {"projects": "src/MyWorker/*.csproj", "mode": "docker"},
+#             {"projects": "src/MyApi/*.csproj", "mode": "efbundle",
+#              "startupProject": "src/MyApi/MyApi.csproj", "context": "AppDbContext",
+#              "runtime": "linux-x64", "selfContained": true}
+#           ]
+#         publishArtifacts: true
+#         version: ${{ needs.version.outputs.json }}
+#         artifactSuffix: '_ci'
+# =============================================================================
+
+name: Build - .NET
+
+on:
+  workflow_call:
+    inputs:
+      # Directory containing the .NET project/solution
+      rootDirectory:
+        description: "Root directory of the .NET project"
+        type: string
+        default: "."
+
+      # Enable/disable code linting and license checks
+      lint:
+        description: "Run linting and license validation"
+        type: boolean
+        default: true
+
+      # Enable/disable unit tests execution
+      test:
+        description: "Run unit tests"
+        type: boolean
+        default: true
+
+      # Select the test platform used by dotnet test.
+      #   - vstest: classic VSTest-based execution with coverlet.collector
+      #   - mtp: Microsoft Testing Platform mode for .NET 10 SDK and MTP-enabled test projects
+      testRunner:
+        description: "Test runner: vstest or mtp"
+        type: string
+        default: "vstest"
+
+      # Enable NuGet lock file validation (packages.lock.json).
+      # When enabled, restore uses --locked-mode to ensure the lock file is
+      # up-to-date and no dependency drift occurs.
+      nugetLockFile:
+        description: "Enforce NuGet lock file (--locked-mode)"
+        type: boolean
+        default: false
+
+      # Enable or disable NuGet audit during restore
+      nugetAuditEnabled:
+        description: "Enable NuGet vulnerability audit"
+        type: boolean
+        default: true
+
+      # Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
+      nugetAuditMode:
+        description: "NuGet audit mode: direct or all"
+        type: string
+        default: "direct"
+
+      # Treat audit warnings as errors and fail the build
+      nugetAuditFailBuild:
+        description: "Fail the build on NuGet audit findings"
+        type: boolean
+        default: false
+
+      # Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
+      nugetAuditLevel:
+        description: "Minimum NuGet audit severity"
+        type: string
+        default: "high"
+
+      # Optional workflow artifacts (JSON list) to download and copy before build steps run.
+      # Each entry downloads an artifact of the current run and copies selected files
+      # into the checked-out repository.
+      # Optional per-artifact keys:
+      #   - sourcePath (string) — path inside the downloaded artifact to copy from (default: artifact root)
+      #   - targetPath (string) — destination path relative to the repository root (default: rootDirectory)
+      #   - contents (string) — bash globstar pattern (default: '**')
+      #   - cleanTargetFolder (boolean) — clean target before copying (default: false)
+      #   - overWrite (boolean) — overwrite existing files (default: true)
+      preBuildArtifacts:
+        description: "JSON list of artifacts to download and copy before build"
+        type: string
+        default: "[]"
+
+      # List of publish configurations (JSON).
+      # Each entry defines a project glob pattern and its publish mode.
+      # Supported modes: standard, zip, docker, nuget, efbundle
+      # Optional per-target keys:
+      #   - includeSymbols (boolean, default: true) — only applies to nuget mode
+      #   - startupProject (string) — only applies to efbundle mode
+      #   - context (string) — only applies to efbundle mode
+      #   - framework (string) — only applies to efbundle mode
+      #   - runtime (string) — only applies to efbundle mode, for example linux-x64
+      #   - selfContained (boolean, default: false) — only applies to efbundle mode
+      #   - noBuild (boolean, default: true) — only applies to efbundle mode
+      #   - outputName (string) — only applies to efbundle mode
+      # Leave as [] for validation or nightly audits without creating publish artifacts.
+      publishTargets:
+        description: "JSON list of publish targets (projects + mode + options)"
+        type: string
+        default: "[]"
+
+      # Upload created artifacts as workflow artifacts.
+      # Set to false to exercise build/package steps without uploading artifacts.
+      publishArtifacts:
+        description: "Upload created artifacts as workflow artifacts"
+        type: boolean
+        default: true
+
+      # Version JSON emitted by build-version.yml (`json` output).
+      # Required when publishTargets is not empty and publishArtifacts is true.
+      # Expected keys: core, semver, fullSemver, sha, shortSha, assembly
+      version:
+        description: "Version JSON from build-version.yml"
+        type: string
+        default: "{}"
+
+      # Optional suffix appended to artifact names (e.g. '_ci' → nuget-packages_ci).
+      # Artifact names must be unique within a workflow run.
+      artifactSuffix:
+        description: "Suffix appended to artifact names"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Optional token with read:packages used for GitHub Packages NuGet sources
+      packagesToken:
+        description: "Token for GitHub Packages restore (defaults to GITHUB_TOKEN)"
+        required: false
+
+    outputs:
+      dotnetVersion:
+        description: "Resolved .NET SDK version"
+        value: ${{ jobs.job_build_dotnet.outputs.dotnetVersion }}
+
+jobs:
+  job_build_dotnet:
+    name: "DotNet: Build"
+    runs-on: ${{ inputs.runsOn }}
+
+    defaults:
+      run:
+        shell: bash
+
+    outputs:
+      dotnetVersion: ${{ steps.dotnetInfo.outputs.dotnetVersion }}
+
+    env:
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+    steps:
+      # ------------------------------------------------------------
+      # Checkout Repository
+      # ------------------------------------------------------------
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # Parse and Validate JSON Inputs
+      # ------------------------------------------------------------
+      - name: Parse and validate inputs
+        id: cfg
+        env:
+          TEST_RUNNER: ${{ inputs.testRunner }}
+          AUDIT_MODE: ${{ inputs.nugetAuditMode }}
+          AUDIT_LEVEL: ${{ inputs.nugetAuditLevel }}
+          PRE_BUILD_ARTIFACTS: ${{ inputs.preBuildArtifacts }}
+          PUBLISH_TARGETS: ${{ inputs.publishTargets }}
+          VERSION_JSON: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          error=0
+
+          case "$TEST_RUNNER" in
+            vstest|mtp) ;;
+            *) echo "::error::Invalid testRunner '$TEST_RUNNER'. Supported values: vstest, mtp."; error=1 ;;
+          esac
+
+          case "$AUDIT_MODE" in
+            direct|all) ;;
+            *) echo "::error::Invalid nugetAuditMode '$AUDIT_MODE'. Supported values: direct, all."; error=1 ;;
+          esac
+
+          case "$AUDIT_LEVEL" in
+            low|moderate|high|critical) ;;
+            *) echo "::error::Invalid nugetAuditLevel '$AUDIT_LEVEL'. Supported values: low, moderate, high, critical."; error=1 ;;
+          esac
+
+          if ! jq -e 'type == "array"' <<<"${PRE_BUILD_ARTIFACTS:-[]}" >/dev/null 2>&1; then
+            echo "::error::preBuildArtifacts must be a JSON array."
+            error=1
+          elif ! jq -e 'all(.[]; (.artifactName // "") != "")' <<<"${PRE_BUILD_ARTIFACTS:-[]}" >/dev/null; then
+            echo "::error::Every preBuildArtifacts entry requires artifactName."
+            error=1
+          fi
+
+          if ! jq -e 'type == "array"' <<<"${PUBLISH_TARGETS:-[]}" >/dev/null 2>&1; then
+            echo "::error::publishTargets must be a JSON array."
+            error=1
+          else
+            invalid=$(jq -r '.[] | select((.projects // "") == "" or ((.mode // "") | IN("standard","zip","docker","nuget","efbundle") | not)) | tojson' <<<"${PUBLISH_TARGETS:-[]}")
+            if [ -n "$invalid" ]; then
+              echo "::error::Every publish target requires projects and a mode of standard, zip, docker, nuget, or efbundle. Invalid: $invalid"
+              error=1
+            fi
+          fi
+
+          version="${VERSION_JSON:-}"
+          [ -n "$version" ] || version='{}'
+          if ! jq -e 'type == "object"' <<<"$version" >/dev/null 2>&1; then
+            echo "::error::version must be a JSON object (use needs.<job>.outputs.json from build-version.yml)."
+            error=1
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
+
+          targets="${PUBLISH_TARGETS:-[]}"
+          prebuild="${PRE_BUILD_ARTIFACTS:-[]}"
+
+          # Staging directory for all publish outputs
+          echo "ARTIFACTS_DIR=$RUNNER_TEMP/artifacts" >> "$GITHUB_ENV"
+
+          # Expose version values to all following steps
+          {
+            echo "SEMVER_CORE=$(jq -r '.core // ""' <<<"$version")"
+            echo "SEMVER_SEMVER=$(jq -r '.semver // ""' <<<"$version")"
+            echo "SEMVER_FULLSEMVER=$(jq -r '.fullSemver // ""' <<<"$version")"
+            echo "SEMVER_SHA=$(jq -r '.sha // ""' <<<"$version")"
+            echo "SEMVER_SHORTSHA=$(jq -r '.shortSha // ""' <<<"$version")"
+            echo "ASSEMBLY_VERSION=$(jq -r '.assembly // ""' <<<"$version")"
+          } >> "$GITHUB_ENV"
+
+          # Download pattern for pre-build artifacts: name or {name1,name2}
+          prebuildCount=$(jq 'length' <<<"$prebuild")
+          if [ "$prebuildCount" -eq 1 ]; then
+            prebuildPattern=$(jq -r '.[0].artifactName' <<<"$prebuild")
+          else
+            prebuildPattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$prebuild")}"
+          fi
+
+          {
+            echo "targetCount=$(jq 'length' <<<"$targets")"
+            echo "prebuildCount=$prebuildCount"
+            echo "prebuildPattern=$prebuildPattern"
+            for mode in standard zip docker nuget efbundle; do
+              echo "has_${mode}=$(jq --arg m "$mode" 'any(.[]; .mode == $m)' <<<"$targets")"
+            done
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Publish targets:"
+          jq -r '.[] | "  - \(.mode): \(.projects)"' <<<"$targets"
+
+      # ------------------------------------------------------------
+      # Download Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - name: Download pre-build artifacts
+        if: steps.cfg.outputs.prebuildCount != '0'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ steps.cfg.outputs.prebuildPattern }}
+          path: ${{ runner.temp }}/prebuild-artifacts
+
+      # ------------------------------------------------------------
+      # Copy Pre-Build Artifacts
+      # ------------------------------------------------------------
+      - name: Copy pre-build artifacts
+        if: steps.cfg.outputs.prebuildCount != '0'
+        env:
+          PRE_BUILD_ARTIFACTS: ${{ inputs.preBuildArtifacts }}
+          ROOT_DIR: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+          shopt -s globstar dotglob nullglob
+
+          while IFS= read -r item; do
+            name=$(jq -r '.artifactName' <<<"$item")
+            sourcePath=$(jq -r '.sourcePath // "."' <<<"$item")
+            targetPath=$(jq -r --arg d "$ROOT_DIR" '.targetPath // $d' <<<"$item")
+            contents=$(jq -r '.contents // "**"' <<<"$item")
+            clean=$(jq -r '.cleanTargetFolder // false' <<<"$item")
+            overwrite=$(jq -r 'if .overWrite == null then true else .overWrite end' <<<"$item")
+
+            src="$RUNNER_TEMP/prebuild-artifacts/$name/$sourcePath"
+            dest="$GITHUB_WORKSPACE/$targetPath"
+
+            echo "::group::Copy pre-build artifact: $name"
+            echo "Source:   $src"
+            echo "Target:   $dest"
+            echo "Contents: $contents"
+
+            if [ ! -d "$src" ]; then
+              echo "::error::Pre-build artifact path not found: $src"
+              exit 1
+            fi
+
+            if [ "$clean" = "true" ]; then
+              echo "Cleaning target folder: $dest"
+              rm -rf "$dest"
+            fi
+            mkdir -p "$dest"
+
+            copied=0
+            pushd "$src" >/dev/null
+            # shellcheck disable=SC2086 # contents is an intentional glob pattern
+            for file in $contents; do
+              [ -f "$file" ] || continue
+              if [ -e "$dest/$file" ] && [ "$overwrite" != "true" ]; then
+                echo "Skipping existing file: $file"
+                continue
+              fi
+              mkdir -p "$dest/$(dirname "$file")"
+              cp "$file" "$dest/$file"
+              copied=$((copied + 1))
+            done
+            popd >/dev/null
+
+            echo "Copied $copied file(s)."
+            echo "::endgroup::"
+          done < <(jq -c '.[]' <<<"$PRE_BUILD_ARTIFACTS")
+
+      # ------------------------------------------------------------
+      # Validate Version (Only if Uploading Artifacts)
+      # ------------------------------------------------------------
+      - name: Validate version is set
+        if: steps.cfg.outputs.targetCount != '0' && inputs.publishArtifacts
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          error=0
+
+          for pair in \
+            "core:$SEMVER_CORE" \
+            "semver:$SEMVER_SEMVER" \
+            "fullSemver:$SEMVER_FULLSEMVER" \
+            "sha:$SEMVER_SHA" \
+            "shortSha:$SEMVER_SHORTSHA" \
+            "assembly:$ASSEMBLY_VERSION"; do
+            key="${pair%%:*}"
+            value="${pair#*:}"
+            if [ -z "$value" ]; then
+              echo "ERROR: version.$key is not set"
+              error=1
+            else
+              echo "version.$key: $value"
+            fi
+          done
+
+          if [ "$error" -ne 0 ]; then
+            echo "::error::Version validation failed. All version fields are required when publish targets are defined."
+            exit 1
+          fi
+
+          echo "Version validation passed."
+
+      # ------------------------------------------------------------
+      # Update Version in Configuration Files (When Supplied)
+      # ------------------------------------------------------------
+      - name: Update version in appsettings.json
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$SEMVER_CORE" ]; then
+            echo "No version supplied; keeping appsettings.json unchanged."
+            exit 0
+          fi
+
+          find . -name "appsettings.json" -type f \
+            -not -path "*/bin/*" \
+            -not -path "*/obj/*" \
+            -not -path "*/node_modules/*" | while read -r file; do
+            echo "Updating version in: $file"
+            jq --arg core "$SEMVER_CORE" \
+               --arg semver "$SEMVER_SEMVER" \
+               --arg fullsemver "$SEMVER_FULLSEMVER" \
+               --arg sha "$SEMVER_SHA" \
+               --arg shortsha "$SEMVER_SHORTSHA" \
+               '. + {Version: {Core: $core, SemVer: $semver, FullSemVer: $fullsemver, Sha: $sha, ShortSha: $shortsha}}' \
+               "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+          done
+
+      # ------------------------------------------------------------
+      # Setup .NET SDK (Using global.json)
+      # ------------------------------------------------------------
+      - name: Setup .NET SDK from global.json
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: ${{ inputs.rootDirectory }}/global.json
+
+      # ------------------------------------------------------------
+      # Publish Resolved .NET SDK Version as Output
+      # ------------------------------------------------------------
+      - name: Publish .NET SDK version as output
+        id: dotnetInfo
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          DOTNET_VERSION=$(dotnet --version)
+          echo "Resolved .NET SDK version: $DOTNET_VERSION"
+          echo "dotnetVersion=$DOTNET_VERSION" >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Find Solution File (.sln or .slnx)
+      # ------------------------------------------------------------
+      - name: Locate solution file
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          SOLUTION_FILE=$(find . -maxdepth 1 \( -name "*.slnx" -o -name "*.sln" \) -type f | head -n 1)
+
+          if [ -z "$SOLUTION_FILE" ]; then
+            echo "::error::No solution file found (.sln or .slnx)"
+            exit 1
+          fi
+
+          ABSOLUTE_PATH=$(cd "$(dirname "$SOLUTION_FILE")" && pwd)/$(basename "$SOLUTION_FILE")
+          echo "Found solution file: $ABSOLUTE_PATH"
+          echo "SOLUTION_FILE=$ABSOLUTE_PATH" >> "$GITHUB_ENV"
+
+          case "$SOLUTION_FILE" in
+            *.slnx) echo "Solution format: SLNX (XML-based)" ;;
+            *)      echo "Solution format: SLN (traditional)" ;;
+          esac
+
+      # ------------------------------------------------------------
+      # Authenticate GitHub Packages NuGet sources
+      # Adds credentials to every source in NuGet.config files that
+      # points to nuget.pkg.github.com. Other sources are untouched.
+      # ------------------------------------------------------------
+      - name: Authenticate GitHub Packages NuGet sources
+        env:
+          PACKAGES_TOKEN: ${{ secrets.packagesToken || github.token }}
+        run: |
+          set -euo pipefail
+
+          FOUND=0
+          while IFS= read -r -d '' configFile; do
+            while IFS= read -r sourceKey; do
+              [ -n "$sourceKey" ] || continue
+              echo "Authenticating source '$sourceKey' in $configFile"
+              dotnet nuget update source "$sourceKey" \
+                --username "$GITHUB_ACTOR" \
+                --password "$PACKAGES_TOKEN" \
+                --store-password-in-clear-text \
+                --configfile "$configFile" >/dev/null
+              FOUND=$((FOUND + 1))
+            done < <(grep -oiE '<add[^>]*nuget\.pkg\.github\.com[^>]*>' "$configFile" | sed -nE 's/.*key="([^"]*)".*/\1/p')
+          done < <(find "$GITHUB_WORKSPACE" -iname "nuget.config" -type f -not -path "*/node_modules/*" -print0)
+
+          if [ "$FOUND" -eq 0 ]; then
+            echo "No GitHub Packages NuGet sources found in NuGet.config files."
+          else
+            echo "Authenticated $FOUND GitHub Packages NuGet source(s)."
+          fi
+
+      # ------------------------------------------------------------
+      # Restore .NET Local Tools
+      # ------------------------------------------------------------
+      - name: Restore .NET local tools
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          echo "Restoring .NET local tools..."
+          dotnet tool restore
+
+          if ! dotnet tool list --local | grep -q "nuget-license"; then
+            echo "::error::nuget-license is not listed in dotnet-tools.json. Please add it with: dotnet tool install nuget-license"
+            exit 1
+          fi
+
+          echo "nuget-license found in local tools."
+
+      # ------------------------------------------------------------
+      # Restore NuGet Dependencies
+      # ------------------------------------------------------------
+      - name: Restore NuGet packages
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          NUGET_LOCK_FILE: ${{ inputs.nugetLockFile }}
+          NUGET_AUDIT_ENABLED: ${{ inputs.nugetAuditEnabled }}
+          NUGET_AUDIT_MODE: ${{ inputs.nugetAuditMode }}
+          NUGET_AUDIT_LEVEL: ${{ inputs.nugetAuditLevel }}
+          NUGET_AUDIT_FAIL_BUILD: ${{ inputs.nugetAuditFailBuild }}
+        run: |
+          set -euo pipefail
+
+          RESTORE_ARGS=()
+
+          if [ "$NUGET_LOCK_FILE" = "true" ]; then
+            echo "Lock file mode enabled — using --locked-mode"
+            RESTORE_ARGS+=(--locked-mode)
+          fi
+
+          if [ "$NUGET_AUDIT_ENABLED" = "true" ]; then
+            RESTORE_ARGS+=(-p:NuGetAudit=true)
+            RESTORE_ARGS+=("-p:NuGetAuditMode=$NUGET_AUDIT_MODE")
+            RESTORE_ARGS+=("-p:NuGetAuditLevel=$NUGET_AUDIT_LEVEL")
+          fi
+
+          if [ "$NUGET_AUDIT_FAIL_BUILD" = "true" ]; then
+            RESTORE_ARGS+=(-warnAsError:NU1901,NU1902,NU1903,NU1904)
+          fi
+
+          if [ -f "NuGet.config" ]; then
+            dotnet restore "$SOLUTION_FILE" --configfile NuGet.config "${RESTORE_ARGS[@]}"
+          else
+            dotnet restore "$SOLUTION_FILE" "${RESTORE_ARGS[@]}"
+          fi
+
+      # ------------------------------------------------------------
+      # Check for License Violations (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - name: Check for license violations
+        if: inputs.lint
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          LICENSE_ARGS=(-i "$SOLUTION_FILE" --include-transitive)
+          LICENSE_ARGS+=(--allowed-license-types license-whitelist.json)
+          LICENSE_ARGS+=(--error-only)
+
+          if [ -f "license-ignore.json" ]; then
+            echo "Found license-ignore.json — adding --ignored-packages"
+            LICENSE_ARGS+=(--ignored-packages license-ignore.json)
+          fi
+
+          if [ -f "license-url-mapping.json" ]; then
+            echo "Found license-url-mapping.json — adding --licenseurl-to-license-mappings"
+            LICENSE_ARGS+=(--licenseurl-to-license-mappings license-url-mapping.json)
+          fi
+
+          if [ -f "license-file-mapping.json" ]; then
+            echo "Found license-file-mapping.json — adding --licensefile-to-license-mappings"
+            LICENSE_ARGS+=(--licensefile-to-license-mappings license-file-mapping.json)
+          fi
+
+          if [ -f "license-overwride.json" ]; then
+            echo "Found license-overwride.json — adding --override-package-information"
+            LICENSE_ARGS+=(--override-package-information license-overwride.json)
+          fi
+
+          echo "Running: dotnet tool run nuget-license ${LICENSE_ARGS[*]}"
+          dotnet tool run nuget-license "${LICENSE_ARGS[@]}"
+
+      # ------------------------------------------------------------
+      # Lint Code with dotnet-format (Only if Linting Enabled)
+      # ------------------------------------------------------------
+      - name: Lint code with dotnet-format
+        if: inputs.lint
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          dotnet format "$SOLUTION_FILE" \
+            --no-restore \
+            --verify-no-changes \
+            --severity error \
+            --verbosity detailed
+
+      # ------------------------------------------------------------
+      # Build Projects
+      # ------------------------------------------------------------
+      - name: Build projects
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          version_args=()
+          if [ -n "$SEMVER_CORE" ]; then
+            version_args+=("-p:Version=$SEMVER_CORE")
+            version_args+=("-p:AssemblyVersion=$ASSEMBLY_VERSION")
+            version_args+=("-p:FileVersion=$ASSEMBLY_VERSION")
+            version_args+=("-p:IncludeSourceRevisionInInformationalVersion=false")
+            if [ -n "$SEMVER_FULLSEMVER" ]; then
+              version_args+=("-p:InformationalVersion=$SEMVER_FULLSEMVER")
+            fi
+          fi
+
+          dotnet build "$SOLUTION_FILE" -c Release --no-restore "${version_args[@]}"
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with VSTest and Code Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Run unit tests with coverage
+        if: inputs.test && inputs.testRunner == 'vstest'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          dotnet test "$SOLUTION_FILE" \
+            -c Release \
+            --no-build \
+            --collect:"XPlat Code Coverage" \
+            --logger "trx;LogFileName=test-results.trx" \
+            --results-directory ./TestResults/Coverage \
+            -- \
+            DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=opencover \
+            RunConfiguration.DisableAppDomain=true
+
+      # ------------------------------------------------------------
+      # Run Unit Tests with Microsoft Testing Platform and Code Coverage
+      # ------------------------------------------------------------
+      - name: Run unit tests with MTP coverage
+        if: inputs.test && inputs.testRunner == 'mtp'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          dotnet test \
+            --solution "$SOLUTION_FILE" \
+            -c Release \
+            --no-build \
+            --results-directory ./TestResults/Coverage \
+            --report-trx \
+            --coverage \
+            --coverage-output-format cobertura
+
+      # ------------------------------------------------------------
+      # Write Test Result Summary (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Write test result summary
+        if: always() && inputs.test
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t TRX_FILES < <(find . -name "*.trx" -type f -not -path "*/node_modules/*" | sort)
+
+          {
+            echo "## .NET Tests"
+            echo ""
+            if [ "${#TRX_FILES[@]}" -eq 0 ]; then
+              echo "No TRX result files were found."
+            else
+              echo "| Result file | Total | Passed | Failed |"
+              echo "|---|---:|---:|---:|"
+              for trx in "${TRX_FILES[@]}"; do
+                counters=$(grep -o '<Counters [^>]*' "$trx" | head -n 1 || true)
+                total=$(sed -nE 's/.* total="([0-9]+)".*/\1/p' <<<"$counters")
+                passed=$(sed -nE 's/.* passed="([0-9]+)".*/\1/p' <<<"$counters")
+                failed=$(sed -nE 's/.* failed="([0-9]+)".*/\1/p' <<<"$counters")
+                echo "| \`$(basename "$trx")\` | ${total:-?} | ${passed:-?} | ${failed:-?} |"
+              done
+            fi
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ------------------------------------------------------------
+      # Merge Coverage Reports (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Merge coverage reports
+        if: inputs.test
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          echo "Merging coverage reports..."
+
+          dotnet tool run reportgenerator \
+            "-reports:./TestResults/Coverage/**/coverage.opencover.xml;./TestResults/Coverage/**/*.cobertura.xml" \
+            -targetdir:./TestResults/Coverage/Report \
+            "-reporttypes:Html;Cobertura;MarkdownSummaryGithub" \
+            "-filefilters:-**/*.g.cs;-**/*.Generated.cs"
+
+          if [ ! -s ./TestResults/Coverage/Report/Cobertura.xml ]; then
+            echo "::error::Coverage report is empty. No coverage data was collected."
+            exit 1
+          fi
+
+          if [ -f ./TestResults/Coverage/Report/SummaryGithub.md ]; then
+            cat ./TestResults/Coverage/Report/SummaryGithub.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo "Coverage report generated at ./TestResults/Coverage/Report"
+
+      # ------------------------------------------------------------
+      # Upload Test Results and Coverage (Only if Testing Enabled)
+      # ------------------------------------------------------------
+      - name: Upload test results and coverage
+        if: always() && inputs.test
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results${{ inputs.artifactSuffix }}
+          path: ${{ inputs.rootDirectory }}/TestResults
+          if-no-files-found: warn
+
+      # ============================================================
+      # Publish Targets
+      # Iterates over each entry in publishTargets and runs the
+      # appropriate publish step based on mode. Outputs are staged
+      # per mode and uploaded once per mode below.
+      # ============================================================
+      - name: Create publish target outputs
+        if: steps.cfg.outputs.targetCount != '0'
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          PUBLISH_TARGETS: ${{ inputs.publishTargets }}
+        run: |
+          set -euo pipefail
+
+          # Fallback when no version is supplied (mirrors the Azure DevOps Build.BuildId fallback)
+          BUILD_ID="$GITHUB_RUN_ID"
+
+          # Iterate over all projects matching the target glob
+          find_projects() {
+            local pattern="$1"
+            find . -path "./$pattern" -type f | sort
+          }
+
+          no_match() {
+            echo "::error::No projects matched: $1"
+            exit 1
+          }
+
+          # ------------------------------------------------------------
+          # Publish: standard
+          # ------------------------------------------------------------
+          publish_standard() {
+            local projects="$1" found=0 PROJECT_FILE PROJECT_NAME OUTPUT_DIR
+            local STAGING_DIR="$ARTIFACTS_DIR/dotnet"
+            mkdir -p "$STAGING_DIR"
+
+            local version_args=()
+            if [ -n "$SEMVER_CORE" ]; then
+              version_args+=("-p:Version=$SEMVER_CORE")
+            fi
+
+            while IFS= read -r PROJECT_FILE; do
+              found=$((found + 1))
+              PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+              OUTPUT_DIR="${STAGING_DIR}/${PROJECT_NAME}"
+
+              echo "Publishing project: $PROJECT_FILE -> $OUTPUT_DIR"
+              dotnet publish "$PROJECT_FILE" \
+                -o "$OUTPUT_DIR" \
+                -c Release \
+                "${version_args[@]}" \
+                --no-build \
+                --no-restore
+            done < <(find_projects "$projects")
+
+            [ "$found" -gt 0 ] || no_match "$projects"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: zip
+          # ------------------------------------------------------------
+          publish_zip() {
+            local projects="$1" found=0 PROJECT_FILE PROJECT_NAME OUTPUT_DIR ZIP_FILE
+            local STAGING_DIR="$RUNNER_TEMP/staging-zip"
+            local ZIP_DIR="$ARTIFACTS_DIR/zip"
+            mkdir -p "$STAGING_DIR" "$ZIP_DIR"
+
+            local version_args=()
+            if [ -n "$SEMVER_CORE" ]; then
+              version_args+=("-p:Version=$SEMVER_CORE")
+            fi
+            local archive_version="${SEMVER_CORE:-$BUILD_ID}"
+
+            while IFS= read -r PROJECT_FILE; do
+              found=$((found + 1))
+              PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+              OUTPUT_DIR="${STAGING_DIR}/${PROJECT_NAME}"
+
+              echo "Publishing project: $PROJECT_FILE -> $OUTPUT_DIR"
+              dotnet publish "$PROJECT_FILE" \
+                -o "$OUTPUT_DIR" \
+                -c Release \
+                "${version_args[@]}" \
+                --no-build \
+                --no-restore
+
+              ZIP_FILE="${ZIP_DIR}/${PROJECT_NAME}-${archive_version}.zip"
+              echo "Zipping $OUTPUT_DIR -> $ZIP_FILE"
+              (cd "$OUTPUT_DIR" && zip -qr "$ZIP_FILE" .)
+              echo "Created: $ZIP_FILE"
+            done < <(find_projects "$projects")
+
+            [ "$found" -gt 0 ] || no_match "$projects"
+            ls -lh "$ZIP_DIR"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: nuget
+          # Packages get RepositoryUrl set to this GitHub repository when
+          # the project does not define one, so GitHub Packages links them.
+          # ------------------------------------------------------------
+          publish_nuget() {
+            local projects="$1" include_symbols="$2" found=0 project repo_url
+            local PACKAGE_DIR="$ARTIFACTS_DIR/nuget-packages"
+            mkdir -p "$PACKAGE_DIR"
+
+            local PACK_ARGS=(-c Release -o "$PACKAGE_DIR" --no-restore --no-build)
+            if [ -n "$SEMVER_CORE" ]; then
+              PACK_ARGS+=("-p:PackageVersion=$SEMVER_CORE")
+            fi
+
+            if [ "$include_symbols" = "true" ]; then
+              echo "Including symbols package"
+              PACK_ARGS+=(--include-symbols -p:SymbolPackageFormat=snupkg)
+            fi
+
+            while IFS= read -r project; do
+              found=$((found + 1))
+              local project_args=("${PACK_ARGS[@]}")
+              repo_url=$(dotnet msbuild "$project" -getProperty:RepositoryUrl 2>/dev/null | tr -d '[:space:]' || true)
+              if [ -z "$repo_url" ]; then
+                project_args+=("-p:RepositoryUrl=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" -p:RepositoryType=git)
+              fi
+
+              echo "Packing project: $project"
+              dotnet pack "$project" "${project_args[@]}"
+            done < <(find_projects "$projects")
+
+            [ "$found" -gt 0 ] || no_match "$projects"
+            ls -lh "$PACKAGE_DIR"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: efbundle
+          # ------------------------------------------------------------
+          publish_efbundle() {
+            local target="$1" found=0 PROJECT_FILE PROJECT_NAME BUNDLE_NAME OUTPUT_FILE
+            local EFBUNDLE_DIR="$ARTIFACTS_DIR/efbundle"
+            mkdir -p "$EFBUNDLE_DIR"
+
+            local PROJECTS STARTUP_PROJECT DB_CONTEXT FRAMEWORK RUNTIME SELF_CONTAINED NO_BUILD OUTPUT_NAME
+            PROJECTS=$(jq -r '.projects' <<<"$target")
+            STARTUP_PROJECT=$(jq -r '.startupProject // ""' <<<"$target")
+            DB_CONTEXT=$(jq -r '.context // ""' <<<"$target")
+            FRAMEWORK=$(jq -r '.framework // ""' <<<"$target")
+            RUNTIME=$(jq -r '.runtime // ""' <<<"$target")
+            SELF_CONTAINED=$(jq -r '.selfContained // false' <<<"$target")
+            NO_BUILD=$(jq -r 'if .noBuild == null then true else .noBuild end' <<<"$target")
+            OUTPUT_NAME=$(jq -r '.outputName // ""' <<<"$target")
+
+            if ! dotnet ef --version >/dev/null 2>&1; then
+              echo "::error::dotnet ef is not available. Install dotnet-ef in the local tool manifest or on the runner."
+              echo "Example: dotnet tool install dotnet-ef"
+              exit 1
+            fi
+
+            local bundle_version="${SEMVER_CORE:-$BUILD_ID}"
+
+            while IFS= read -r PROJECT_FILE; do
+              found=$((found + 1))
+              PROJECT_NAME=$(basename "$(dirname "$PROJECT_FILE")")
+              BUNDLE_NAME="$OUTPUT_NAME"
+
+              if [ -z "$BUNDLE_NAME" ]; then
+                BUNDLE_NAME="${PROJECT_NAME}-${bundle_version}"
+                if [ -n "$RUNTIME" ]; then
+                  BUNDLE_NAME="${BUNDLE_NAME}-${RUNTIME}"
+                fi
+              fi
+
+              OUTPUT_FILE="${EFBUNDLE_DIR}/${BUNDLE_NAME}"
+              echo "Creating EF Core migration bundle: $PROJECT_FILE -> $OUTPUT_FILE"
+
+              local BUNDLE_ARGS=(
+                ef migrations bundle
+                --project "$PROJECT_FILE"
+                --configuration Release
+                --output "$OUTPUT_FILE"
+                --force
+              )
+              if [ -n "$STARTUP_PROJECT" ]; then BUNDLE_ARGS+=(--startup-project "$STARTUP_PROJECT"); fi
+              if [ -n "$DB_CONTEXT" ]; then BUNDLE_ARGS+=(--context "$DB_CONTEXT"); fi
+              if [ -n "$FRAMEWORK" ]; then BUNDLE_ARGS+=(--framework "$FRAMEWORK"); fi
+              if [ -n "$RUNTIME" ]; then BUNDLE_ARGS+=(--target-runtime "$RUNTIME"); fi
+              if [ "$SELF_CONTAINED" = "true" ]; then BUNDLE_ARGS+=(--self-contained); fi
+              if [ "$NO_BUILD" = "true" ]; then BUNDLE_ARGS+=(--no-build); fi
+
+              dotnet "${BUNDLE_ARGS[@]}"
+              chmod +x "$OUTPUT_FILE"
+            done < <(find_projects "$PROJECTS")
+
+            [ "$found" -gt 0 ] || no_match "$PROJECTS"
+            ls -lh "$EFBUNDLE_DIR"
+          }
+
+          # ------------------------------------------------------------
+          # Publish: docker
+          # Uses the .NET SDK container support and writes image archives.
+          # ------------------------------------------------------------
+          publish_docker() {
+            local projects="$1" found=0 PROJECT_FILE
+            local DOCKER_DIR="$ARTIFACTS_DIR/docker"
+            mkdir -p "$DOCKER_DIR"
+
+            local version_args=()
+            if [ -n "$SEMVER_CORE" ]; then
+              version_args+=("-p:Version=$SEMVER_CORE")
+            fi
+
+            while IFS= read -r PROJECT_FILE; do
+              found=$((found + 1))
+              echo "Publishing container for: $PROJECT_FILE"
+              dotnet publish "$PROJECT_FILE" \
+                -c Release \
+                /t:PublishContainer \
+                -p:ContainerArchiveOutputPath="$DOCKER_DIR/" \
+                "${version_args[@]}" \
+                -p:ContainerImageTag="${SEMVER_SEMVER:-$BUILD_ID}" \
+                --no-build \
+                --no-restore
+            done < <(find_projects "$projects")
+
+            [ "$found" -gt 0 ] || no_match "$projects"
+            ls -lh "$DOCKER_DIR"
+          }
+
+          index=0
+          while IFS= read -r target; do
+            index=$((index + 1))
+            mode=$(jq -r '.mode' <<<"$target")
+            projects=$(jq -r '.projects' <<<"$target")
+
+            echo "::group::[$index] Publish $mode: $projects"
+            case "$mode" in
+              standard) publish_standard "$projects" ;;
+              zip)      publish_zip "$projects" ;;
+              nuget)    publish_nuget "$projects" "$(jq -r 'if .includeSymbols == null then true else .includeSymbols end' <<<"$target")" ;;
+              efbundle) publish_efbundle "$target" ;;
+              docker)   publish_docker "$projects" ;;
+            esac
+            echo "::endgroup::"
+          done < <(jq -c '.[]' <<<"$PUBLISH_TARGETS")
+
+      # ------------------------------------------------------------
+      # Upload: standard
+      # ------------------------------------------------------------
+      - name: Upload standard artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_standard == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: dotnet${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/dotnet
+          include-hidden-files: true
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: zip
+      # ------------------------------------------------------------
+      - name: Upload zip artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_zip == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: zip${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/zip
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: nuget
+      # ------------------------------------------------------------
+      - name: Upload NuGet packages
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_nuget == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: nuget-packages${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/nuget-packages
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: efbundle
+      # ------------------------------------------------------------
+      - name: Upload EF Core migration bundles
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_efbundle == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: efbundle${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/efbundle
+          if-no-files-found: error
+
+      # ------------------------------------------------------------
+      # Upload: docker
+      # ------------------------------------------------------------
+      - name: Upload Docker image artifacts
+        if: inputs.publishArtifacts && steps.cfg.outputs.has_docker == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker${{ inputs.artifactSuffix }}
+          path: ${{ env.ARTIFACTS_DIR }}/docker
+          compression-level: 0
+          if-no-files-found: error

@@ -1,0 +1,429 @@
+# =============================================================================
+# Workflow: build-version.yml
+#
+# Purpose:
+#   Calculates a version from the workflow run (date + run number) or from
+#   GitVersion. Designed to be called as a reusable workflow from other
+#   workflows; downstream jobs consume the outputs through `needs`.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, git, jq, curl)
+#
+# Features:
+#   - Full git history checkout for accurate versioning
+#   - Uses global.json when present, otherwise installs the latest active .NET SDK
+#   - Uses dotnet-tools.json when present, otherwise installs the latest dotnet-gitversion
+#   - Parses GitVersion JSON output in a single invocation
+#   - Exposes every value as an individual output and as one JSON object
+#
+# Inputs:
+#   - versionSource (runName, semver)
+#   - rootDirectory
+#   - config
+#   - runName
+#   - runsOn
+#
+# Outputs:
+#   - VERSION_CORE           — Package-safe three-part version (e.g. 1.2.3 or 20260925.2.0)
+#   - VERSION_SEMVER         — Display/tag version (e.g. 1.2.3-beta.1 or 20260925.2)
+#   - VERSION_FULLSEMVER     — Full version (e.g. 1.2.3-beta.1+4 or 20260925.2)
+#   - VERSION_SHA            — Full Git SHA
+#   - VERSION_SHORTSHA       — Short Git SHA
+#   - VERSION_ASSEMBLY       — Four numeric parts for .NET assemblies
+#   - VERSION_SEMVER_RELEASE — Release-ready version (with or without pre-release tag)
+#   - json                   — {"core","semver","fullSemver","sha","shortSha","assembly","semverRelease"}
+#                              Pass this to the `version` input of the build/publish/deploy workflows.
+#
+# Usage:
+#   jobs:
+#     version:
+#       uses: Neskatin/Workflows/.github/workflows/build-version.yml@v2
+#       with:
+#         rootDirectory: '.'
+#         # versionSource: semver
+#         # config: 'GitVersion.yml'
+#
+#     build:
+#       needs: version
+#       uses: Neskatin/Workflows/.github/workflows/build-dotnet.yml@v2
+#       with:
+#         version: ${{ needs.version.outputs.json }}
+# =============================================================================
+
+name: Build - Calculate Version
+
+on:
+  workflow_call:
+    inputs:
+      # Version source: 'runName' (yyyyMMdd.runNumber) or 'semver' (GitVersion)
+      versionSource:
+        description: "Version source: runName or semver"
+        type: string
+        default: "runName"
+
+      # Directory containing GitVersion.yml, global.json, and dotnet-tools.json
+      rootDirectory:
+        description: "Root directory used for versioning"
+        type: string
+        default: "."
+
+      # GitVersion configuration file (relative to rootDirectory)
+      config:
+        description: "GitVersion configuration file path"
+        type: string
+        default: "GitVersion.yml"
+
+      # Optional run name override in yyyyMMdd.revision format.
+      # Empty uses <UTC date of the run>.<github.run_number>.
+      runName:
+        description: "Run name override (yyyyMMdd.revision)"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    outputs:
+      VERSION_CORE:
+        description: "Package-safe three-part version"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_CORE }}
+      VERSION_SEMVER:
+        description: "Display/tag version"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_SEMVER }}
+      VERSION_FULLSEMVER:
+        description: "Full version including metadata"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_FULLSEMVER }}
+      VERSION_SHA:
+        description: "Full Git SHA"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_SHA }}
+      VERSION_SHORTSHA:
+        description: "Short Git SHA"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_SHORTSHA }}
+      VERSION_ASSEMBLY:
+        description: "Four-part .NET assembly version"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_ASSEMBLY }}
+      VERSION_SEMVER_RELEASE:
+        description: "Release-ready version"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_SEMVER_RELEASE }}
+      json:
+        description: "All version values as one JSON object"
+        value: ${{ jobs.job_calculate_version.outputs.json }}
+
+jobs:
+  job_calculate_version:
+    name: "Calculate Version"
+    runs-on: ${{ inputs.runsOn }}
+
+    defaults:
+      run:
+        shell: bash
+
+    outputs:
+      VERSION_CORE: ${{ steps.runname.outputs.VERSION_CORE || steps.gitversion.outputs.VERSION_CORE }}
+      VERSION_SEMVER: ${{ steps.runname.outputs.VERSION_SEMVER || steps.gitversion.outputs.VERSION_SEMVER }}
+      VERSION_FULLSEMVER: ${{ steps.runname.outputs.VERSION_FULLSEMVER || steps.gitversion.outputs.VERSION_FULLSEMVER }}
+      VERSION_SHA: ${{ steps.runname.outputs.VERSION_SHA || steps.gitversion.outputs.VERSION_SHA }}
+      VERSION_SHORTSHA: ${{ steps.runname.outputs.VERSION_SHORTSHA || steps.gitversion.outputs.VERSION_SHORTSHA }}
+      VERSION_ASSEMBLY: ${{ steps.runname.outputs.VERSION_ASSEMBLY || steps.gitversion.outputs.VERSION_ASSEMBLY }}
+      VERSION_SEMVER_RELEASE: ${{ steps.runname.outputs.VERSION_SEMVER_RELEASE || steps.gitversion.outputs.VERSION_SEMVER_RELEASE }}
+      json: ${{ steps.runname.outputs.json || steps.gitversion.outputs.json }}
+
+    steps:
+      # -----------------------------------------------------------------
+      # Validate inputs
+      # -----------------------------------------------------------------
+      - name: Validate inputs
+        env:
+          VERSION_SOURCE: ${{ inputs.versionSource }}
+        run: |
+          set -euo pipefail
+
+          case "$VERSION_SOURCE" in
+            runName|semver) echo "Version source: $VERSION_SOURCE" ;;
+            *)
+              echo "::error::Invalid versionSource '$VERSION_SOURCE'. Supported values: runName, semver."
+              exit 1
+              ;;
+          esac
+
+      # -----------------------------------------------------------------
+      # Checkout repository with full history for GitVersion
+      # -----------------------------------------------------------------
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      # -----------------------------------------------------------------
+      # Resolve run name (yyyyMMdd.revision) and its package/assembly forms
+      # -----------------------------------------------------------------
+      - name: Resolve version from workflow run
+        id: runname
+        if: inputs.versionSource == 'runName'
+        env:
+          RUN_NAME_OVERRIDE: ${{ inputs.runName }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          RUN_NAME="${RUN_NAME_OVERRIDE:-$(date -u +%Y%m%d).${GITHUB_RUN_NUMBER}}"
+
+          if [[ ! "$RUN_NAME" =~ ^([0-9]{4})([0-9]{2})([0-9]{2})\.([0-9]+)$ ]]; then
+            echo "::error::Run name must be yyyyMMdd.revision: $RUN_NAME"
+            exit 1
+          fi
+          year=${BASH_REMATCH[1]}
+          month=$((10#${BASH_REMATCH[2]}))
+          day=$((10#${BASH_REMATCH[3]}))
+          revision=$((10#${BASH_REMATCH[4]}))
+          if ! date -d "${year}-${month}-${day}" +%Y%m%d | grep -qx "${RUN_NAME:0:8}" || (( revision < 1 || revision > 65534 )); then
+            echo "::error::Run name has an invalid date or revision: $RUN_NAME"
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[[:xdigit:]]{7,}$ ]]; then
+            echo "::error::github.sha must be a Git SHA."
+            exit 1
+          fi
+
+          core="${RUN_NAME}.0"
+          assembly="${year}.${month}.${day}.${revision}"
+          shortSha="${SOURCE_SHA:0:7}"
+
+          {
+            echo "VERSION_CORE=$core"
+            echo "VERSION_SEMVER=$RUN_NAME"
+            echo "VERSION_FULLSEMVER=$RUN_NAME"
+            echo "VERSION_SHA=$SOURCE_SHA"
+            echo "VERSION_SHORTSHA=$shortSha"
+            echo "VERSION_ASSEMBLY=$assembly"
+            echo "VERSION_SEMVER_RELEASE=$RUN_NAME"
+            echo "json=$(jq -nc \
+              --arg core "$core" --arg semver "$RUN_NAME" --arg fullSemver "$RUN_NAME" \
+              --arg sha "$SOURCE_SHA" --arg shortSha "$shortSha" --arg assembly "$assembly" \
+              --arg semverRelease "$RUN_NAME" \
+              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease}')"
+          } >> "$GITHUB_OUTPUT"
+
+          echo ""
+          echo "=============================================================================="
+          echo "Version Summary"
+          echo "=============================================================================="
+          echo "Core Version:     $core"
+          echo "SemVer:           $RUN_NAME"
+          echo "Full SemVer:      $RUN_NAME"
+          echo "Assembly Version: $assembly"
+          echo "Release Version:  $RUN_NAME"
+          echo "Git SHA:          $SOURCE_SHA"
+          echo "Short SHA:        $shortSha"
+          echo "=============================================================================="
+
+      # -----------------------------------------------------------------
+      # Detect SDK and local tool configuration (GitVersion only)
+      # -----------------------------------------------------------------
+      - name: Detect .NET SDK and tool configuration
+        id: detect
+        if: inputs.versionSource == 'semver'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          if [ -f "global.json" ]; then
+            echo "global.json found. Using repository-pinned .NET SDK."
+            echo "hasGlobalJson=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "global.json not found. Using latest supported .NET SDK."
+            echo "hasGlobalJson=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ -f ".config/dotnet-tools.json" ]; then
+            echo ".config/dotnet-tools.json found. Using repository-pinned local tools."
+            echo "hasToolManifest=true" >> "$GITHUB_OUTPUT"
+            echo "DOTNET_TOOL_MANIFEST=.config/dotnet-tools.json" >> "$GITHUB_ENV"
+          elif [ -f "dotnet-tools.json" ]; then
+            echo "dotnet-tools.json found in the working directory. Using repository-pinned local tools."
+            echo "hasToolManifest=true" >> "$GITHUB_OUTPUT"
+            echo "DOTNET_TOOL_MANIFEST=dotnet-tools.json" >> "$GITHUB_ENV"
+          else
+            echo "No dotnet-tools.json found. Installing latest dotnet-gitversion."
+            echo "hasToolManifest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # -----------------------------------------------------------------
+      # Setup .NET SDK from global.json when available
+      # -----------------------------------------------------------------
+      - name: Setup .NET SDK from global.json
+        if: inputs.versionSource == 'semver' && steps.detect.outputs.hasGlobalJson == 'true'
+        uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: ${{ inputs.rootDirectory }}/global.json
+
+      # -----------------------------------------------------------------
+      # Resolve latest active .NET SDK when global.json is absent
+      # -----------------------------------------------------------------
+      - name: Resolve latest active .NET SDK
+        id: latestsdk
+        if: inputs.versionSource == 'semver' && steps.detect.outputs.hasGlobalJson == 'false'
+        run: |
+          set -euo pipefail
+
+          releaseIndexUrl="https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json"
+          echo "Resolving latest active .NET SDK from: $releaseIndexUrl"
+
+          latestSdk=$(
+            curl -fsSL "$releaseIndexUrl" |
+            jq -r '
+              [
+                ."releases-index"[]
+                | select(."support-phase" == "active")
+                | select(."latest-sdk" != null and ."latest-sdk" != "")
+              ]
+              | sort_by(."channel-version" | split(".") | map(tonumber))
+              | last
+              | ."latest-sdk"
+            '
+          )
+
+          if [ -z "$latestSdk" ] || [ "$latestSdk" = "null" ]; then
+            echo "::error::Could not resolve the latest active .NET SDK version."
+            exit 1
+          fi
+
+          echo "Latest active .NET SDK: $latestSdk"
+          echo "sdk=$latestSdk" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------
+      # Setup latest active .NET SDK when global.json is absent
+      # -----------------------------------------------------------------
+      - name: Setup latest .NET SDK
+        if: inputs.versionSource == 'semver' && steps.detect.outputs.hasGlobalJson == 'false'
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: ${{ steps.latestsdk.outputs.sdk }}
+
+      # -----------------------------------------------------------------
+      # Install dotnet-gitversion pinned by the local tool manifest
+      # -----------------------------------------------------------------
+      - name: Install manifest dotnet-gitversion
+        if: inputs.versionSource == 'semver' && steps.detect.outputs.hasToolManifest == 'true'
+        working-directory: ${{ inputs.rootDirectory }}
+        run: |
+          set -euo pipefail
+
+          gitVersionPackageId=$(
+            jq -r '
+              .tools
+              | to_entries[]
+              | select((.value.commands // []) | index("dotnet-gitversion"))
+              | .key
+            ' "$DOTNET_TOOL_MANIFEST" |
+            head -n 1
+          )
+
+          if [ -z "$gitVersionPackageId" ] || [ "$gitVersionPackageId" = "null" ]; then
+            echo "::error::No tool with command dotnet-gitversion is listed in $DOTNET_TOOL_MANIFEST. Please add it with: dotnet tool install GitVersion.Tool --tool-manifest $DOTNET_TOOL_MANIFEST"
+            exit 1
+          fi
+
+          gitVersionToolVersion=$(jq -r --arg packageId "$gitVersionPackageId" '.tools[$packageId].version' "$DOTNET_TOOL_MANIFEST")
+          if [ -z "$gitVersionToolVersion" ] || [ "$gitVersionToolVersion" = "null" ]; then
+            echo "::error::$gitVersionPackageId in $DOTNET_TOOL_MANIFEST does not declare a version."
+            exit 1
+          fi
+
+          echo "Restoring .NET local tools..."
+          dotnet tool restore --tool-manifest "$DOTNET_TOOL_MANIFEST"
+
+          toolPath="$RUNNER_TEMP/dotnet-gitversion"
+          echo "Installing $gitVersionPackageId $gitVersionToolVersion to: $toolPath"
+          dotnet tool install "$gitVersionPackageId" --tool-path "$toolPath" --version "$gitVersionToolVersion"
+
+          echo "$toolPath" >> "$GITHUB_PATH"
+
+      # -----------------------------------------------------------------
+      # Install latest GitVersion when no local tool manifest is available
+      # -----------------------------------------------------------------
+      - name: Install latest dotnet-gitversion
+        if: inputs.versionSource == 'semver' && steps.detect.outputs.hasToolManifest == 'false'
+        run: |
+          set -euo pipefail
+
+          toolPath="$RUNNER_TEMP/dotnet-gitversion"
+          echo "Installing latest dotnet-gitversion to: $toolPath"
+          dotnet tool install GitVersion.Tool --tool-path "$toolPath"
+
+          echo "$toolPath" >> "$GITHUB_PATH"
+
+      # -----------------------------------------------------------------
+      # Calculate semantic version with GitVersion (single invocation)
+      # -----------------------------------------------------------------
+      - name: Calculate semantic version with GitVersion
+        id: gitversion
+        if: inputs.versionSource == 'semver'
+        working-directory: ${{ inputs.rootDirectory }}
+        env:
+          GITVERSION_CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+
+          echo "Running GitVersion with config: $GITVERSION_CONFIG"
+
+          # Single GitVersion invocation — capture JSON output
+          output=$(dotnet-gitversion /config "$GITVERSION_CONFIG")
+
+          echo "GitVersion JSON output:"
+          echo "$output"
+          echo ""
+
+          # Parse version components from JSON
+          branchName=$(echo "$output" | jq -r '.BranchName')
+          semver=$(echo "$output" | jq -r '.SemVer')
+          fullsemver=$(echo "$output" | jq -r '.FullSemVer')
+          sha=$(echo "$output" | jq -r '.Sha')
+          shortsha=$(echo "$output" | jq -r '.ShortSha')
+          majorMinorPatch=$(echo "$output" | jq -r '.MajorMinorPatch')
+          preReleaseTagWithDash=$(echo "$output" | jq -r '.PreReleaseTagWithDash')
+
+          # Calculate release version (with or without pre-release tag)
+          if [ "$branchName" != "main" ] && [ "$branchName" != "master" ]; then
+            semverRelease="${majorMinorPatch}${preReleaseTagWithDash}"
+            echo "Non-main branch detected: $branchName"
+            echo "Using pre-release version: $semverRelease"
+          else
+            semverRelease="$majorMinorPatch"
+            echo "Main branch detected: $branchName"
+            echo "Using release version: $semverRelease"
+          fi
+
+          {
+            echo "VERSION_CORE=$majorMinorPatch"
+            echo "VERSION_SEMVER=$semver"
+            echo "VERSION_FULLSEMVER=$fullsemver"
+            echo "VERSION_SHA=$sha"
+            echo "VERSION_SHORTSHA=$shortsha"
+            echo "VERSION_ASSEMBLY=$majorMinorPatch.0"
+            echo "VERSION_SEMVER_RELEASE=$semverRelease"
+            echo "json=$(jq -nc \
+              --arg core "$majorMinorPatch" --arg semver "$semver" --arg fullSemver "$fullsemver" \
+              --arg sha "$sha" --arg shortSha "$shortsha" --arg assembly "$majorMinorPatch.0" \
+              --arg semverRelease "$semverRelease" \
+              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease}')"
+          } >> "$GITHUB_OUTPUT"
+
+          # Display calculated versions
+          echo ""
+          echo "=============================================================================="
+          echo "Version Summary"
+          echo "=============================================================================="
+          echo "Branch Name:      $branchName"
+          echo "Core Version:     $majorMinorPatch"
+          echo "SemVer:           $semver"
+          echo "Full SemVer:      $fullsemver"
+          echo "Assembly Version: $majorMinorPatch.0"
+          echo "Release Version:  $semverRelease"
+          echo "Git SHA:          $sha"
+          echo "Short SHA:        $shortsha"
+          echo "=============================================================================="

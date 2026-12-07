@@ -1,0 +1,327 @@
+# =============================================================================
+# Workflow: publish-docker-ghcr.yml
+#
+# Purpose:
+#   Loads pre-built Docker image archives from workflow artifacts, retags
+#   them with version tags, and pushes them to the GitHub Container Registry
+#   (ghcr.io) or another registry.
+#
+# Supports:
+#   - GitHub-hosted runners
+#   - Self-hosted Linux runners (bash, docker)
+#
+# Features:
+#   - Downloads Docker image archives (.tar / .tar.gz) from preceding jobs
+#   - Loads images via `docker load`
+#   - Adds the org.opencontainers.image.source label so GHCR links the
+#     package to this repository (inherits repository access and visibility)
+#   - Generates version tags, branch tags, latest, and PR tags
+#   - Pushes tagged images to the registry
+#   - Supports multiple image artifacts in a single job
+#
+# Notes:
+#   - For ghcr.io the calling job must grant `packages: write` and `contents: read`.
+#   - Other registries: set `registry` and pass registryUsername/registryPassword.
+#
+# Inputs:
+#   - images (JSON list of { artifactName, imageName })
+#   - registry
+#   - owner
+#   - version (JSON from build-version.yml `json` output; required)
+#   - defaultBranch
+#   - environment
+#   - runsOn
+#
+# Secrets:
+#   - registryUsername (optional) — defaults to github.actor
+#   - registryPassword (optional) — defaults to GITHUB_TOKEN
+#
+# Usage:
+#   jobs:
+#     publish_docker:
+#       needs: [version, build]
+#       permissions:
+#         contents: read
+#         packages: write
+#       uses: Neskatin/Workflows/.github/workflows/publish-docker-ghcr.yml@v2
+#       with:
+#         images: >-
+#           [
+#             {"artifactName": "docker_api", "imageName": "my-api"},
+#             {"artifactName": "docker_web", "imageName": "my-web"}
+#           ]
+#         version: ${{ needs.version.outputs.json }}
+# =============================================================================
+
+name: Publish - Docker to GHCR
+
+on:
+  workflow_call:
+    inputs:
+      # List of Docker image artifacts to load and push (JSON).
+      # Each entry defines:
+      #   - artifactName: workflow artifact name from the build job (e.g. 'docker_api')
+      #   - imageName: target image name in the registry (e.g. 'my-api')
+      images:
+        description: "JSON list of Docker images to publish"
+        type: string
+        default: "[]"
+
+      # Container registry host (e.g. ghcr.io, myregistry.azurecr.io)
+      registry:
+        description: "Container registry host"
+        type: string
+        default: "ghcr.io"
+
+      # Registry namespace. Empty uses the lowercase repository owner.
+      owner:
+        description: "Registry namespace (defaults to repository owner)"
+        type: string
+        default: ""
+
+      # Version JSON emitted by build-version.yml (`json` output).
+      # Expected keys: core, semver, fullSemver, sha, shortSha
+      version:
+        description: "Version JSON from build-version.yml"
+        type: string
+        default: "{}"
+
+      # Default branch name used for the 'latest' tag
+      defaultBranch:
+        description: "Default branch name for the latest tag"
+        type: string
+        default: "main"
+
+      # Optional GitHub environment (approvals, secrets, deployment history).
+      # Leave empty to run without an environment.
+      environment:
+        description: "GitHub environment name"
+        type: string
+        default: ""
+
+      # Runner label used for the job
+      runsOn:
+        description: "Runner label (ubuntu-latest, self-hosted, ...)"
+        type: string
+        default: "ubuntu-latest"
+
+    secrets:
+      # Optional registry username (defaults to github.actor)
+      registryUsername:
+        description: "Container registry username"
+        required: false
+
+      # Optional registry password/token (defaults to GITHUB_TOKEN)
+      registryPassword:
+        description: "Container registry password or token"
+        required: false
+
+jobs:
+  job_docker_publish:
+    name: "Docker: Publish"
+    runs-on: ${{ inputs.runsOn }}
+    environment: ${{ inputs.environment }}
+
+    permissions:
+      contents: read
+      packages: write
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # ------------------------------------------------------------
+      # Validate Inputs and Version
+      # ------------------------------------------------------------
+      - name: Validate inputs and version
+        id: cfg
+        env:
+          IMAGES: ${{ inputs.images }}
+          VERSION_JSON: ${{ inputs.version }}
+          OWNER_INPUT: ${{ inputs.owner }}
+        run: |
+          set -euo pipefail
+
+          error=0
+          images="${IMAGES:-[]}"
+          version="${VERSION_JSON:-}"
+          [ -n "$version" ] || version='{}'
+
+          if ! jq -e 'type == "array" and length > 0' <<<"$images" >/dev/null 2>&1; then
+            echo "::error::images must be a non-empty JSON array of {artifactName, imageName}."
+            error=1
+          elif ! jq -e 'all(.[]; (.artifactName // "") != "" and (.imageName // "") != "")' <<<"$images" >/dev/null; then
+            echo "::error::Every images entry requires artifactName and imageName."
+            error=1
+          fi
+
+          if ! jq -e 'type == "object"' <<<"$version" >/dev/null 2>&1; then
+            echo "::error::version must be a JSON object (use needs.<job>.outputs.json from build-version.yml)."
+            exit 1
+          fi
+
+          for key in core semver fullSemver sha shortSha; do
+            value=$(jq -r --arg k "$key" '.[$k] // ""' <<<"$version")
+            if [ -z "$value" ]; then
+              echo "ERROR: version.$key is not set"
+              error=1
+            else
+              echo "version.$key: $value"
+            fi
+          done
+
+          if [ "$error" -ne 0 ]; then
+            echo "::error::Input validation failed. All version fields are required."
+            exit 1
+          fi
+
+          OWNER="${OWNER_INPUT:-$GITHUB_REPOSITORY_OWNER}"
+          {
+            echo "SEMVER_CORE=$(jq -r '.core' <<<"$version")"
+            echo "SEMVER_SEMVER=$(jq -r '.semver' <<<"$version")"
+            echo "SEMVER_SHA=$(jq -r '.sha' <<<"$version")"
+            echo "REGISTRY_OWNER=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
+          } >> "$GITHUB_ENV"
+
+          if [ "$(jq 'length' <<<"$images")" -eq 1 ]; then
+            pattern=$(jq -r '.[0].artifactName' <<<"$images")
+          else
+            pattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$images")}"
+          fi
+          echo "pattern=$pattern" >> "$GITHUB_OUTPUT"
+          echo "Version validation passed."
+
+      # ------------------------------------------------------------
+      # Download Docker Image Artifacts
+      # Each artifact is extracted to images/<artifactName>.
+      # ------------------------------------------------------------
+      - name: Download Docker image artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ steps.cfg.outputs.pattern }}
+          path: ${{ runner.temp }}/images
+
+      # ------------------------------------------------------------
+      # Log in to Container Registry
+      # The login action logs out automatically when the job ends.
+      # ------------------------------------------------------------
+      - name: Log in to container registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.registryUsername || github.actor }}
+          password: ${{ secrets.registryPassword || github.token }}
+
+      # ============================================================
+      # Images Loop
+      # Loads each artifact, labels, retags, and pushes.
+      # ============================================================
+      - name: Load, tag, and push images
+        env:
+          IMAGES: ${{ inputs.images }}
+          DOCKER_REGISTRY: ${{ inputs.registry }}
+          DEFAULT_BRANCH: ${{ inputs.defaultBranch }}
+          PULL_REQUEST_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          # Branch name like Azure DevOps Build.SourceBranchName: last path
+          # segment of the branch, sanitized for Docker tags.
+          RAW_BRANCH="${GITHUB_HEAD_REF:-$GITHUB_REF_NAME}"
+          BRANCH_NAME="${RAW_BRANCH##*/}"
+          BRANCH_NAME=$(echo "$BRANCH_NAME" | sed -E 's/[^A-Za-z0-9_.-]+/-/g; s/^[.-]+//' | cut -c1-100)
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          SOURCE_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+
+          SUMMARY="## Published Docker images"$'\n'
+
+          while IFS= read -r image; do
+            ARTIFACT_NAME=$(jq -r '.artifactName' <<<"$image")
+            IMAGE_NAME=$(jq -r '.imageName' <<<"$image" | tr '[:upper:]' '[:lower:]')
+            ARTIFACT_DIR="$RUNNER_TEMP/images/$ARTIFACT_NAME"
+            IMAGE_BASE="${DOCKER_REGISTRY}/${REGISTRY_OWNER}/${IMAGE_NAME}"
+
+            echo "::group::Image: $IMAGE_NAME"
+            echo "Artifact dir:     $ARTIFACT_DIR"
+            echo "Image base:       $IMAGE_BASE"
+
+            # Load all archives from the artifact directory
+            SOURCE_IMAGE=""
+            while IFS= read -r archive; do
+              echo "Loading: $archive"
+              LOAD_OUTPUT=$(docker load -i "$archive")
+              echo "$LOAD_OUTPUT"
+
+              LOADED_REF=$(sed -nE 's/^Loaded image: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
+              if [ -z "$LOADED_REF" ]; then
+                LOADED_REF=$(sed -nE 's/^Loaded image ID: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
+              fi
+              if [ -n "$LOADED_REF" ]; then
+                SOURCE_IMAGE="$LOADED_REF"
+              fi
+            done < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f \( -name "*.tar" -o -name "*.tar.gz" -o -name "*.tgz" \) | sort)
+
+            if [ -z "$SOURCE_IMAGE" ]; then
+              echo "::error::No Docker images were loaded from artifact '$ARTIFACT_NAME'"
+              exit 1
+            fi
+            echo "Source image: $SOURCE_IMAGE"
+
+            # Link the image to this repository (GHCR) when the label is missing
+            EXISTING_SOURCE=$(docker image inspect "$SOURCE_IMAGE" \
+              --format '{{ index .Config.Labels "org.opencontainers.image.source" }}' 2>/dev/null || true)
+            if [ -z "$EXISTING_SOURCE" ] || [ "$EXISTING_SOURCE" = "<no value>" ]; then
+              echo "Adding label org.opencontainers.image.source=$SOURCE_URL"
+              printf 'FROM %s\nLABEL org.opencontainers.image.source="%s"\nLABEL org.opencontainers.image.revision="%s"\nLABEL org.opencontainers.image.version="%s"\n' \
+                "$SOURCE_IMAGE" "$SOURCE_URL" "$SEMVER_SHA" "$SEMVER_SEMVER" \
+                | docker build --quiet -t "${IMAGE_BASE}:labeled" -
+              SOURCE_IMAGE="${IMAGE_BASE}:labeled"
+            fi
+
+            # Build tag list
+            TAGS=()
+            if [ "$BRANCH_NAME" = "$DEFAULT_BRANCH" ]; then
+              TAGS+=("${IMAGE_BASE}:latest")
+            fi
+            if [ -n "$SEMVER_CORE" ]; then
+              TAGS+=("${IMAGE_BASE}:${SEMVER_CORE}")
+            fi
+            if [ -n "$SEMVER_SEMVER" ] && [ "$SEMVER_SEMVER" != "$SEMVER_CORE" ]; then
+              TAGS+=("${IMAGE_BASE}:${SEMVER_SEMVER}")
+            fi
+            TAGS+=("${IMAGE_BASE}:${BRANCH_NAME}-${SHORT_SHA}")
+            TAGS+=("${IMAGE_BASE}:${BRANCH_NAME}")
+            if [ -n "${PULL_REQUEST_NUMBER:-}" ]; then
+              TAGS+=("${IMAGE_BASE}:pr-${PULL_REQUEST_NUMBER}")
+            fi
+
+            echo ""
+            echo "Generated tags:"
+            printf '  - %s\n' "${TAGS[@]}"
+
+            # Tag and push each tag
+            for TAG in "${TAGS[@]}"; do
+              echo "Tagging: $SOURCE_IMAGE -> $TAG"
+              docker tag "$SOURCE_IMAGE" "$TAG"
+              echo "Pushing: $TAG"
+              docker push "$TAG"
+            done
+
+            echo ""
+            echo "=============================================================================="
+            echo "Docker image published: $IMAGE_NAME"
+            echo "=============================================================================="
+            echo "Registry:  $DOCKER_REGISTRY"
+            echo "Image:     $IMAGE_BASE"
+            echo "Version:   $SEMVER_CORE"
+            echo ""
+            echo "Pull command:"
+            echo "  docker pull ${TAGS[0]}"
+            echo "=============================================================================="
+            echo "::endgroup::"
+
+            SUMMARY+="- \`${TAGS[0]}\` ($(printf '%s, ' "${TAGS[@]##*:}" | sed 's/, $//'))"$'\n'
+          done < <(jq -c '.[]' <<<"$IMAGES")
+
+          echo "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,255 @@
+# =============================================================================
+# Workflow: sample-angular.yml
+#
+# Purpose:
+#   Full CI/CD example for the Angular sample project (sample/angular).
+#   Exercises the reusable workflows in this repository end to end:
+#   PR validation (lint, test, build, package without uploads) and CI/CD
+#   (build, publish npm + Docker to GitHub Packages, tag, fake deploy).
+#
+# Features:
+#   - PR Build: lint, test, build and package (no artifact uploads)
+#   - CI/CD Build: build, publish npm package to GitHub Packages, push Docker
+#     image to GHCR, tag repository, deploy SPA (faked)
+#   - Versioning via run name (default) or GitVersion
+#
+# Notes:
+#   - GitHub Packages requires npm packages to be scoped to the repository
+#     owner (lowercase), e.g. @neskatin/sample-lib.
+#
+# Triggers:
+#   - Manual only (workflow_dispatch), mirroring `trigger: none` of the
+#     Azure DevOps sample. Publishing is opt-in via the `publish` input.
+#
+# Local testing (act):
+#   make sample-angular-pr     # PR validation only
+#   make sample-angular        # PR + CI build, no publishing
+# =============================================================================
+
+name: Sample - Angular
+
+on:
+  workflow_dispatch:
+    inputs:
+      prValidation:
+        description: "Run PR validation (lint, test, package without uploads)"
+        type: boolean
+        default: true
+      ciBuild:
+        description: "Run CI build (package and upload artifacts)"
+        type: boolean
+        default: true
+      publish:
+        description: "Publish npm/Docker to GitHub Packages, tag repository and fake deploy"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sample-angular-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ============================================================
+  # PR Validation
+  # Includes lint, tests, version stamping, and all CI build/package targets.
+  # Artifact uploads are disabled.
+  # ============================================================
+
+  # ----------------------------------------------------------
+  # Calculate version using the same source as CI
+  # ----------------------------------------------------------
+  version_pr:
+    name: "PR: Version"
+    if: ${{ inputs.prValidation }}
+    uses: ./.github/workflows/build-version.yml
+    with:
+      rootDirectory: sample/angular
+      # versionSource: semver
+      # config: GitVersion.yml
+
+  # ----------------------------------------------------------
+  # Build, lint, test, and create all CI outputs without uploading artifacts
+  # ----------------------------------------------------------
+  build_pr:
+    name: "PR: Build"
+    needs: version_pr
+    uses: ./.github/workflows/build-javascript.yml
+    with:
+      rootDirectory: sample/angular
+      packageManager: pnpm
+      lint: true
+      test: true
+      npmAuditEnabled: true
+      npmAuditMode: direct
+      npmAuditFailBuild: false
+      npmAuditLevel: high
+      # For nightly audits without packaging, use publishTargets: '[]' and omit version.
+      publishTargets: >-
+        [
+          {"mode": "standard", "outputPath": "dist/sample-app"},
+          {"mode": "zip", "outputPath": "dist/sample-app"},
+          {"mode": "npm", "packageName": "@neskatin/sample-lib", "outputPath": "dist/sample-lib"},
+          {"mode": "docker", "outputPath": "dist/sample-app", "imageName": "sample-app",
+           "dockerfile": "projects/sample-app/Dockerfile",
+           "additionalFiles": ["projects/sample-app/Hallo Welt.txt"]}
+        ]
+      publishArtifacts: false
+      version: ${{ needs.version_pr.outputs.json }}
+      artifactSuffix: _pr
+
+  # ============================================================
+  # CI Build
+  # Calculates version, builds, and uploads artifacts.
+  # No lint/test — CI relies on PR validation having passed.
+  # ============================================================
+  version_ci:
+    name: "CI: Version"
+    needs: build_pr
+    if: ${{ inputs.ciBuild && !failure() && !cancelled() }}
+    uses: ./.github/workflows/build-version.yml
+    with:
+      rootDirectory: sample/angular
+      # versionSource: semver
+      # config: GitVersion.yml
+
+  build_ci:
+    name: "CI: Build"
+    needs: version_ci
+    uses: ./.github/workflows/build-javascript.yml
+    with:
+      rootDirectory: sample/angular
+      packageManager: pnpm
+      lint: false
+      test: false
+      npmAuditEnabled: true
+      npmAuditMode: direct
+      npmAuditFailBuild: false
+      npmAuditLevel: high
+      publishTargets: >-
+        [
+          {"mode": "standard", "outputPath": "dist/sample-app"},
+          {"mode": "zip", "outputPath": "dist/sample-app"},
+          {"mode": "npm", "packageName": "@neskatin/sample-lib", "outputPath": "dist/sample-lib"},
+          {"mode": "docker", "outputPath": "dist/sample-app", "imageName": "sample-app",
+           "dockerfile": "projects/sample-app/Dockerfile",
+           "additionalFiles": ["projects/sample-app/Hallo Welt.txt"]}
+        ]
+      publishArtifacts: true
+      version: ${{ needs.version_ci.outputs.json }}
+      artifactSuffix: _ci
+
+  # ============================================================
+  # Publish npm package to GitHub Packages
+  # ============================================================
+  publish_npm:
+    name: "Publish: npm"
+    needs: build_ci
+    if: ${{ inputs.publish }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-npm-github.yml
+    with:
+      artifactName: npm-packages_ci
+      scope: "@neskatin"
+      packageManager: pnpm
+      nodeVersion: 20.x
+      environment: Pipeline Test
+
+  # ============================================================
+  # Publish Docker image to GitHub Container Registry
+  # ============================================================
+  publish_docker:
+    name: "Publish: Docker"
+    needs: [version_ci, build_ci]
+    if: ${{ inputs.publish }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-docker-ghcr.yml
+    with:
+      images: '[{"artifactName": "docker_ci", "imageName": "sample-app"}]'
+      version: ${{ needs.version_ci.outputs.json }}
+      environment: Pipeline Test
+
+  # ============================================================
+  # Tag Repository with the release version
+  # Prefix is sample-specific so it never collides with the
+  # release tags (v*) of the workflow templates themselves.
+  # ============================================================
+  tag_repository:
+    name: "Tag Repository"
+    needs: [version_ci, publish_npm, publish_docker]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/deploy-tag-repository.yml
+    with:
+      tags: '[{"prefix": "sample-angular-v", "useVersionCore": true, "annotated": true, "force": false}]'
+      version: ${{ needs.version_ci.outputs.json }}
+      environment: Pipeline Test
+
+  # ============================================================
+  # Deploy SPA to Production (Faked)
+  # ============================================================
+  deploy_spa_prod:
+    name: "Fake Deploy SPA to Production"
+    needs: [build_ci, publish_npm]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      # ------------------------------------------------------------
+      # Download Build Artifacts
+      # ------------------------------------------------------------
+      - name: Download SPA artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: spa_ci
+          path: ${{ runner.temp }}/deploy
+
+      # ------------------------------------------------------------
+      # List Downloaded Artifacts
+      # ------------------------------------------------------------
+      - name: List downloaded artifacts
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "Downloaded SPA Artifacts"
+          echo "=============================================================================="
+          find "$RUNNER_TEMP/deploy" -type f | head -50
+          echo "=============================================================================="
+
+      # ------------------------------------------------------------
+      # Fake Deploy to Production
+      # ------------------------------------------------------------
+      - name: Fake deploy SPA to production
+        run: |
+          set -euo pipefail
+
+          echo "=============================================================================="
+          echo "FAKE DEPLOYMENT TO PRODUCTION"
+          echo "=============================================================================="
+          echo ""
+          echo "Deployment Details:"
+          echo "  Environment:   Production"
+          echo "  Application:   Angular Sample App"
+          echo "  Run ID:        $GITHUB_RUN_ID"
+          echo "  Run Number:    $GITHUB_RUN_NUMBER"
+          echo "  Source Branch: $GITHUB_REF_NAME"
+          echo "  Requested By:  $GITHUB_ACTOR"
+          echo ""
+          echo "Simulating deployment steps..."
+          echo "  [1/4] Validating deployment package...    OK"
+          echo "  [2/4] Uploading static assets to CDN...   OK"
+          echo "  [3/4] Invalidating CDN cache...           OK"
+          echo "  [4/4] Running smoke tests...              OK"
+          echo ""
+          echo "=============================================================================="
+          echo "DEPLOYMENT COMPLETE (FAKED)"
+          echo "=============================================================================="
