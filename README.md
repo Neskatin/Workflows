@@ -38,7 +38,7 @@ GitHub only allows reusable workflows directly in `.github/workflows/`, so the A
 - GitHub Actions enabled on the consuming repository.
 - Linux runners (GitHub-hosted `ubuntu-latest` or self-hosted with `bash`, `git`, `jq`, `curl`, `zip`, Docker for docker targets).
 - `GitVersion.yml` when `versionSource: semver` is selected.
-- For .NET builds: a `.sln`/`.slnx` in `rootDirectory`, `global.json` (used by `actions/setup-dotnet`), and a local tool manifest with `nuget-license` when `lint: true`. MTP test runs (`testRunner: mtp`) require a .NET 10 SDK, MTP-enabled test projects, and `global.json` with `test.runner` set to `Microsoft.Testing.Platform`.
+- For .NET builds: a `.sln`/`.slnx` in `rootDirectory`, `global.json` (used by `actions/setup-dotnet`), and a local tool manifest with `nuget-license` when `lint: true`. Multi-targeted projects can install extra SDKs/runtimes via `additionalDotnetVersions`; `global.json` keeps selecting the active SDK. MTP test runs (`testRunner: mtp`) require a .NET 10 SDK, MTP-enabled test projects, and `global.json` with `test.runner` set to `Microsoft.Testing.Platform`.
 - For JavaScript builds: `.nvmrc` and `package.json` plus lockfile in `rootDirectory`. `pnpm`, `npm`, `yarn`, and `bun` are supported; `package.json` `packageManager` wins over the `packageManager` input.
 
 ## Usage
@@ -120,14 +120,15 @@ The complete, runnable examples are [`sample-dotnet.yml`](.github/workflows/samp
 
 Reusable workflow inputs can only be `string`, `boolean`, or `number`, so the Azure DevOps object/list parameters are passed as JSON strings (YAML `>-` keeps them readable):
 
-| Input               | Workflow(s)                                                                | Shape                                                                                                                                                                 |
-| ------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`           | build-dotnet, build-javascript, publish-docker-ghcr, deploy-tag-repository | `${{ needs.<version job>.outputs.json }}` → `{core, semver, fullSemver, sha, shortSha, assembly, semverRelease}`                                                      |
-| `publishTargets`    | build-dotnet                                                               | `[{projects, mode: standard\|zip\|nuget\|docker\|efbundle, includeSymbols?, startupProject?, context?, framework?, runtime?, selfContained?, noBuild?, outputName?}]` |
-| `publishTargets`    | build-javascript                                                           | `[{mode: standard\|zip\|npm\|docker, outputPath?, packageName?, dockerfile?, imageName?, additionalFiles?: []}]`                                                      |
-| `preBuildArtifacts` | build-dotnet, build-javascript                                             | `[{artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite?}]`                                                                               |
-| `images`            | publish-docker-ghcr                                                        | `[{artifactName, imageName}]`                                                                                                                                         |
-| `tags`              | deploy-tag-repository                                                      | `[{prefix?, useVersionCore?, annotated?, force?, customTag?}]`                                                                                                        |
+| Input                      | Workflow(s)                                                                | Shape                                                                                                                                                                 |
+| -------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `version`                  | build-dotnet, build-javascript, publish-docker-ghcr, deploy-tag-repository | `${{ needs.<version job>.outputs.json }}` → `{core, semver, fullSemver, sha, shortSha, assembly, semverRelease}`                                                      |
+| `publishTargets`           | build-dotnet                                                               | `[{projects, mode: standard\|zip\|nuget\|docker\|efbundle, includeSymbols?, startupProject?, context?, framework?, runtime?, selfContained?, noBuild?, outputName?}]` |
+| `publishTargets`           | build-javascript                                                           | `[{mode: standard\|zip\|npm\|docker, outputPath?, packageName?, dockerfile?, imageName?, additionalFiles?: []}]`                                                      |
+| `preBuildArtifacts`        | build-dotnet, build-javascript                                             | `[{artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite?}]`                                                                               |
+| `additionalDotnetVersions` | build-dotnet                                                               | `["8.0.x", "9.0.x"]` — installed next to the `global.json` SDK, which stays active                                                                                    |
+| `images`                   | publish-docker-ghcr                                                        | `[{artifactName, imageName}]`                                                                                                                                         |
+| `tags`                     | deploy-tag-repository                                                      | `[{prefix?, useVersionCore?, annotated?, force?, customTag?}]`                                                                                                        |
 
 Build workflows fail early when `publishTargets` is not empty and the version fields are missing.
 
@@ -206,23 +207,24 @@ Each workflow file starts with a header describing purpose, features and usage. 
 
 #### `build-dotnet.yml`
 
-| Input                 | Type    | Default         | Description                                              |
-| --------------------- | ------- | --------------- | -------------------------------------------------------- |
-| `rootDirectory`       | string  | `.`             | Root directory of the .NET project                       |
-| `lint`                | boolean | `true`          | Run linting and license validation                       |
-| `test`                | boolean | `true`          | Run unit tests                                           |
-| `testRunner`          | string  | `vstest`        | Test runner: vstest or mtp                               |
-| `nugetLockFile`       | boolean | `false`         | Enforce NuGet lock file (--locked-mode)                  |
-| `nugetAuditEnabled`   | boolean | `true`          | Enable NuGet vulnerability audit                         |
-| `nugetAuditMode`      | string  | `direct`        | NuGet audit mode: direct or all                          |
-| `nugetAuditFailBuild` | boolean | `false`         | Fail the build on NuGet audit findings                   |
-| `nugetAuditLevel`     | string  | `high`          | Minimum NuGet audit severity                             |
-| `preBuildArtifacts`   | string  | `[]`            | JSON list of artifacts to download and copy before build |
-| `publishTargets`      | string  | `[]`            | JSON list of publish targets (projects + mode + options) |
-| `publishArtifacts`    | boolean | `true`          | Upload created artifacts as workflow artifacts           |
-| `version`             | string  | `{}`            | Version JSON from build-version.yml                      |
-| `artifactSuffix`      | string  | `""`            | Suffix appended to artifact names                        |
-| `runsOn`              | string  | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)           |
+| Input                      | Type    | Default         | Description                                              |
+| -------------------------- | ------- | --------------- | -------------------------------------------------------- |
+| `rootDirectory`            | string  | `.`             | Root directory of the .NET project                       |
+| `additionalDotnetVersions` | string  | `[]`            | JSON list of additional .NET SDK versions to install     |
+| `lint`                     | boolean | `true`          | Run linting and license validation                       |
+| `test`                     | boolean | `true`          | Run unit tests                                           |
+| `testRunner`               | string  | `vstest`        | Test runner: vstest or mtp                               |
+| `nugetLockFile`            | boolean | `false`         | Enforce NuGet lock file (--locked-mode)                  |
+| `nugetAuditEnabled`        | boolean | `true`          | Enable NuGet vulnerability audit                         |
+| `nugetAuditMode`           | string  | `direct`        | NuGet audit mode: direct or all                          |
+| `nugetAuditFailBuild`      | boolean | `false`         | Fail the build on NuGet audit findings                   |
+| `nugetAuditLevel`          | string  | `high`          | Minimum NuGet audit severity                             |
+| `preBuildArtifacts`        | string  | `[]`            | JSON list of artifacts to download and copy before build |
+| `publishTargets`           | string  | `[]`            | JSON list of publish targets (projects + mode + options) |
+| `publishArtifacts`         | boolean | `true`          | Upload created artifacts as workflow artifacts           |
+| `version`                  | string  | `{}`            | Version JSON from build-version.yml                      |
+| `artifactSuffix`           | string  | `""`            | Suffix appended to artifact names                        |
+| `runsOn`                   | string  | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)           |
 
 | Secret          | Required | Description                                                  |
 | --------------- | -------- | ------------------------------------------------------------ |

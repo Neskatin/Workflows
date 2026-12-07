@@ -75,6 +75,10 @@ jobs:
     uses: ./.github/workflows/build-dotnet.yml
     with:
       rootDirectory: sample/dotnet
+      # Multi-targeted projects (e.g. net8.0;net10.0) can install extra SDKs/runtimes;
+      # global.json still selects the active SDK:
+      # additionalDotnetVersions: '["8.0.x", "9.0.x"]'
+      additionalDotnetVersions: "[]"
       lint: true
       test: true
       testRunner: mtp

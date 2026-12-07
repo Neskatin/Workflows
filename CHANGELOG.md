@@ -26,6 +26,8 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
 - `deploy-tag-repository.yml`, `deploy-run-version-check.yml`, `deploy-run-dotnet.yml`,
   `deploy-run-efbundle.yml` (optional `azure/login` via OIDC), `deploy-run-javascript.yml`.
 - `sample-dotnet.yml` and `sample-angular.yml` with the `sample/` projects.
+- `build-dotnet.yml` `additionalDotnetVersions` input (JSON list) to install extra .NET SDKs for multi-targeting
+  while `global.json` keeps selecting the active SDK.
 - Local testing with act and actionlint (`Makefile`, `.actrc`, `scripts/setup-local.sh`, `scripts/act.sh`, `.secrets.example`).
 - `.github/pull_request_template.md`, `AGENTS.md`, `.aiassistant` rules.
 

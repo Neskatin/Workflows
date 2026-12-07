@@ -12,6 +12,8 @@
 # Features:
 #   - Authenticates GitHub Packages NuGet sources declared in NuGet.config
 #   - Runs linting and license validation
+#   - Installs additional .NET SDKs side by side with the global.json SDK
+#     (multi-targeting, e.g. running net8.0 tests with a net10.0 global.json)
 #   - Runs unit tests (VSTest or Microsoft Testing Platform) with coverage
 #   - Uploads TRX results/coverage and writes a job summary
 #   - Downloads and copies optional pre-build artifacts
@@ -22,6 +24,7 @@
 #
 # Inputs:
 #   - rootDirectory
+#   - additionalDotnetVersions (JSON list of SDK versions, e.g. ["8.0.x", "9.0.x"])
 #   - lint
 #   - test
 #   - testRunner (vstest, mtp)
@@ -52,6 +55,7 @@
 #       uses: Neskatin/Workflows/.github/workflows/build-dotnet.yml@v2
 #       with:
 #         rootDirectory: '.'
+#         additionalDotnetVersions: '["8.0.x", "9.0.x"]'
 #         lint: true
 #         test: true
 #         testRunner: vstest
@@ -84,6 +88,16 @@ on:
         description: "Root directory of the .NET project"
         type: string
         default: "."
+
+      # Additional .NET SDK versions (JSON list) installed next to the SDK from global.json.
+      # Use this for multi-targeted projects (e.g. net8.0;net10.0) whose tests need the
+      # older runtimes. global.json stays the source of truth for the active SDK, so
+      # `dotnet` commands and the dotnetVersion output still resolve via global.json.
+      # Accepts any actions/setup-dotnet version syntax: "8.0.x", "9.0", "8.0.404".
+      additionalDotnetVersions:
+        description: "JSON list of additional .NET SDK versions to install"
+        type: string
+        default: "[]"
 
       # Enable/disable code linting and license checks
       lint:
@@ -463,11 +477,50 @@ jobs:
           done
 
       # ------------------------------------------------------------
-      # Setup .NET SDK (Using global.json)
+      # Resolve Additional .NET SDK Versions
+      # Converts the JSON list into the multiline format expected by
+      # actions/setup-dotnet.
+      # ------------------------------------------------------------
+      - name: Resolve additional .NET SDK versions
+        id: dotnetVersions
+        env:
+          ADDITIONAL_DOTNET_VERSIONS: ${{ inputs.additionalDotnetVersions }}
+        run: |
+          set -euo pipefail
+
+          VERSIONS_JSON="${ADDITIONAL_DOTNET_VERSIONS:-[]}"
+          if [ -z "${VERSIONS_JSON//[[:space:]]/}" ]; then
+            VERSIONS_JSON="[]"
+          fi
+
+          if ! echo "$VERSIONS_JSON" | jq -e 'type == "array" and all(.[]; type == "string" and (gsub("\\s"; "") | length > 0))' > /dev/null; then
+            echo "::error::additionalDotnetVersions must be a JSON list of non-empty strings, e.g. [\"8.0.x\", \"9.0.x\"]"
+            exit 1
+          fi
+
+          VERSIONS=$(echo "$VERSIONS_JSON" | jq -r '.[] | gsub("\\s"; "")')
+
+          if [ -z "$VERSIONS" ]; then
+            echo "No additional .NET SDK versions requested."
+          else
+            echo "Additional .NET SDK versions:"
+            echo "$VERSIONS"
+          fi
+
+          {
+            echo "versions<<EOF"
+            echo "$VERSIONS"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------
+      # Setup .NET SDK (global.json + optional additional versions)
+      # global.json is installed last and remains the active SDK.
       # ------------------------------------------------------------
       - name: Setup .NET SDK from global.json
         uses: actions/setup-dotnet@v6
         with:
+          dotnet-version: ${{ steps.dotnetVersions.outputs.versions }}
           global-json-file: ${{ inputs.rootDirectory }}/global.json
 
       # ------------------------------------------------------------
@@ -481,6 +534,9 @@ jobs:
 
           DOTNET_VERSION=$(dotnet --version)
           echo "Resolved .NET SDK version: $DOTNET_VERSION"
+          echo "::group::Installed .NET SDKs"
+          dotnet --list-sdks
+          echo "::endgroup::"
           echo "dotnetVersion=$DOTNET_VERSION" >> "$GITHUB_OUTPUT"
 
       # ------------------------------------------------------------
