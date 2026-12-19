@@ -236,7 +236,7 @@ jobs:
       # Download Build Artifacts
       # ------------------------------------------------------------
       - name: Download API artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: dotnet_ci
           path: ${{ runner.temp }}/deploy

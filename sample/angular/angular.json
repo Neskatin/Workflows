@@ -96,20 +96,24 @@
     "sample-lib": {
       "projectType": "library",
       "root": "projects/sample-lib",
-      "sourceRoot": "projects/sample-lib/src",
+      "sourceRoot": "projects/sample-lib",
       "prefix": "lib",
       "architect": {
         "build": {
-          "builder": "@angular/build:ng-packagr",
+          "builder": "@angular/build:library",
           "configurations": {
             "production": {
               "tsConfig": "projects/sample-lib/tsconfig.lib.prod.json"
             },
             "development": {
-              "tsConfig": "projects/sample-lib/tsconfig.lib.json"
+              "compilationMode": "full"
             }
           },
-          "defaultConfiguration": "production"
+          "defaultConfiguration": "production",
+          "options": {
+            "tsConfig": "projects/sample-lib/tsconfig.lib.json",
+            "outputPath": "dist/sample-lib"
+          }
         },
         "test": {
           "builder": "@angular/build:unit-test",

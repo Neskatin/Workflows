@@ -510,8 +510,10 @@ Polls an HTTP endpoint or JSON file URL and verifies that the deployed applicati
 
 This repository includes two runnable sample projects under [`sample/`](sample/) wired to manual (`workflow_dispatch`) sample workflows:
 
-- [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) → [`sample/dotnet/`](sample/dotnet/) (.NET API, NuGet library, and xUnit/MTP test project)
-- [`sample-angular.yml`](.github/workflows/sample-angular.yml) → [`sample/angular/`](sample/angular/) (Angular app, publishable library, i18n check, and Vitest tests)
+- [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) → [`sample/dotnet/`](sample/dotnet/) (.NET 11 API, NuGet library, and xUnit/MTP test project)
+- [`sample-angular.yml`](.github/workflows/sample-angular.yml) → [`sample/angular/`](sample/angular/) (Angular 22 app and publishable library, i18n check, and Vitest tests on Node.js 26)
+
+The .NET sample excludes the test-only Microsoft coverage extension from SPDX validation because it ships under the [Microsoft .NET Library license terms](https://www.nuget.org/packages/Microsoft.Testing.Extensions.CodeCoverage/18.12.0/License).
 
 Both sample workflows accept three boolean inputs: `prValidation` (default `true`), `ciBuild` (default `true`), and `publish` (default `false`).
 
