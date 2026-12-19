@@ -37,8 +37,6 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
 
 ### Changed
 
-- Updated the samples to .NET 11 and Angular 22 on Node.js 26, with refreshed package and tool dependencies.
-- Added GitVersion 7 support to semantic version calculation alongside GitVersion 6.
 - Packages are published to GitHub Packages and Docker images to ghcr.io instead of Azure Artifacts.
 - Test results are uploaded as `test-results<suffix>` artifact and summarized in the job summary.
 - `runName` versions use `yyyyMMdd.<run_number>` (overridable via the `runName` input).
