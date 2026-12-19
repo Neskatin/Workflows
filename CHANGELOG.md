@@ -18,6 +18,7 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
 - `jobNameSuffix` is replaced by `artifactSuffix`; `dependsOn` by the caller's `needs`.
 - Publish jobs need `packages: write`, tagging needs `contents: write` granted by the caller.
 - npm packages must be scoped to the repository owner to be published to GitHub Packages.
+- When using .NET linting, rename `license-*.json` configuration files to `nuget-*.json` in `rootDirectory`.
 
 ### Added
 
