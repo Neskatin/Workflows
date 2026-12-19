@@ -1,1 +1,1 @@
-﻿["SecureHive.*"]
+﻿["SecureHive.*", "Microsoft.Testing.Extensions.CodeCoverage"]

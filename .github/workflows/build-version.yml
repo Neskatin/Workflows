@@ -380,8 +380,12 @@ jobs:
 
           echo "Running GitVersion with config: $GITVERSION_CONFIG"
 
-          # Single GitVersion invocation — capture JSON output
-          output=$(dotnet-gitversion /config "$GITVERSION_CONFIG")
+          # GitVersion 6 uses slash options. GitVersion 7 uses long options.
+          if dotnet-gitversion /version >/dev/null 2>&1; then
+            output=$(dotnet-gitversion /config "$GITVERSION_CONFIG")
+          else
+            output=$(dotnet-gitversion --config "$GITVERSION_CONFIG")
+          fi
 
           echo "GitVersion JSON output:"
           echo "$output"
@@ -394,7 +398,7 @@ jobs:
           sha=$(echo "$output" | jq -r '.Sha')
           shortsha=$(echo "$output" | jq -r '.ShortSha')
           majorMinorPatch=$(echo "$output" | jq -r '.MajorMinorPatch')
-          preReleaseTagWithDash=$(echo "$output" | jq -r '.PreReleaseTagWithDash')
+          preReleaseTagWithDash=$(echo "$output" | jq -r '.PreReleaseTagWithDash // .PreReleaseLabelWithDash // ""')
 
           # Calculate release version (with or without pre-release tag)
           if [ "$branchName" != "main" ] && [ "$branchName" != "master" ]; then

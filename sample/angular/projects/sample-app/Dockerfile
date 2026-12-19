@@ -18,7 +18,7 @@
 #   docker run --rm -p 4000:4000 sample-app
 # ============================================================
 
-FROM node:22-alpine
+FROM node:26-alpine
 
 ENV NODE_ENV=production
 ENV PORT=4000

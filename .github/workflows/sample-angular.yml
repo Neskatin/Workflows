@@ -207,7 +207,7 @@ jobs:
       # Download Build Artifacts
       # ------------------------------------------------------------
       - name: Download SPA artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@v8.0.2
         with:
           name: spa_ci
           path: ${{ runner.temp }}/deploy
