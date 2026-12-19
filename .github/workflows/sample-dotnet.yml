@@ -79,6 +79,7 @@ jobs:
       # global.json still selects the active SDK:
       # additionalDotnetVersions: '["8.0.x", "9.0.x"]'
       additionalDotnetVersions: "[]"
+      # NuGet license linting reads nuget-whitelist.json and optional mappings from sample/dotnet.
       lint: true
       test: true
       testRunner: mtp

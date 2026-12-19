@@ -168,8 +168,8 @@ jobs:
   - `reportgenerator` when `test: true` (`dotnet tool install dotnet-reportgenerator-globaltool`)
   - `dotnet-ef` when using the `efbundle` publish mode (`dotnet tool install dotnet-ef`), unless installed on the runner
 - License config files in `rootDirectory` when `lint: true`:
-  - `license-whitelist.json` (required)
-  - Optional: `license-ignore.json`, `license-url-mapping.json`, `license-file-mapping.json`, `license-overwride.json`
+  - `nuget-whitelist.json` (required)
+  - Optional: `nuget-ignore.json`, `nuget-url-mapping.json`, `nuget-file-mapping.json`, `nuget-overwride.json`
 - Optional `NuGet.config`: any source pointing to `nuget.pkg.github.com` is authenticated automatically using `secrets.packagesToken` or `GITHUB_TOKEN`.
 - Optional `appsettings.json`: stamped with a `Version` object (`Core`, `SemVer`, `FullSemVer`, `Sha`, `ShortSha`) when `publishTargets` is non-empty and `version` is supplied.
 
@@ -232,7 +232,7 @@ Restores, audits, checks licenses, lints (`dotnet format`), builds, tests (VSTes
 | -------------------------- | --------- | ----------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | `rootDirectory`            | `string`  | `"."`             | Directory containing the .NET solution and `global.json`                                                                            |
 | `additionalDotnetVersions` | `string`  | `"[]"`            | JSON array of extra .NET SDK versions to install alongside `global.json` (e.g. `["8.0.x", "9.0.x"]`)                                |
-| `lint`                     | `boolean` | `true`            | Run `nuget-license` and `dotnet format --verify-no-changes`                                                                         |
+| `lint`                     | `boolean` | `true`            | Run `nuget-license` using `nuget-whitelist.json` in `rootDirectory` and run `dotnet format --verify-no-changes`                     |
 | `test`                     | `boolean` | `true`            | Run unit tests, generate coverage reports, and upload `test-results<suffix>`                                                        |
 | `testRunner`               | `string`  | `"vstest"`        | Test runner: `vstest` (coverlet) or `mtp` (Microsoft Testing Platform)                                                              |
 | `nugetLockFile`            | `boolean` | `false`           | Enforce `packages.lock.json` via `dotnet restore --locked-mode`                                                                     |

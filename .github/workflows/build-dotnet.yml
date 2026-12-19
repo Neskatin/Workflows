@@ -703,27 +703,27 @@ jobs:
           set -euo pipefail
 
           LICENSE_ARGS=(-i "$SOLUTION_FILE" --include-transitive)
-          LICENSE_ARGS+=(--allowed-license-types license-whitelist.json)
+          LICENSE_ARGS+=(--allowed-license-types nuget-whitelist.json)
           LICENSE_ARGS+=(--error-only)
 
-          if [ -f "license-ignore.json" ]; then
-            echo "Found license-ignore.json — adding --ignored-packages"
-            LICENSE_ARGS+=(--ignored-packages license-ignore.json)
+          if [ -f "nuget-ignore.json" ]; then
+            echo "Found nuget-ignore.json — adding --ignored-packages"
+            LICENSE_ARGS+=(--ignored-packages nuget-ignore.json)
           fi
 
-          if [ -f "license-url-mapping.json" ]; then
-            echo "Found license-url-mapping.json — adding --licenseurl-to-license-mappings"
-            LICENSE_ARGS+=(--licenseurl-to-license-mappings license-url-mapping.json)
+          if [ -f "nuget-url-mapping.json" ]; then
+            echo "Found nuget-url-mapping.json — adding --licenseurl-to-license-mappings"
+            LICENSE_ARGS+=(--licenseurl-to-license-mappings nuget-url-mapping.json)
           fi
 
-          if [ -f "license-file-mapping.json" ]; then
-            echo "Found license-file-mapping.json — adding --licensefile-to-license-mappings"
-            LICENSE_ARGS+=(--licensefile-to-license-mappings license-file-mapping.json)
+          if [ -f "nuget-file-mapping.json" ]; then
+            echo "Found nuget-file-mapping.json — adding --licensefile-to-license-mappings"
+            LICENSE_ARGS+=(--licensefile-to-license-mappings nuget-file-mapping.json)
           fi
 
-          if [ -f "license-overwride.json" ]; then
-            echo "Found license-overwride.json — adding --override-package-information"
-            LICENSE_ARGS+=(--override-package-information license-overwride.json)
+          if [ -f "nuget-overwride.json" ]; then
+            echo "Found nuget-overwride.json — adding --override-package-information"
+            LICENSE_ARGS+=(--override-package-information nuget-overwride.json)
           fi
 
           echo "Running: dotnet tool run nuget-license ${LICENSE_ARGS[*]}"
