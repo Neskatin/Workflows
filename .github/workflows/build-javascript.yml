@@ -41,7 +41,8 @@
 #
 # Artifacts (when publishArtifacts is true):
 #   - spa${artifactSuffix}, zip${artifactSuffix}, npm-packages${artifactSuffix},
-#     docker${artifactSuffix}, test-results${artifactSuffix}
+#     docker${artifactSuffix}
+# Test artifact (when test is true): test-results${artifactSuffix}
 #
 # Usage:
 #   jobs:
@@ -110,9 +111,9 @@ on:
         type: string
         default: "direct"
 
-      # Treat audit findings as errors and fail the build
+      # Fail the build on qualifying findings or when npm audit cannot produce a report.
       npmAuditFailBuild:
-        description: "Fail the build on npm audit findings"
+        description: "Fail the build on qualifying npm audit findings or audit errors"
         type: boolean
         default: false
 
@@ -150,10 +151,10 @@ on:
         type: string
         default: "[]"
 
-      # Upload created artifacts as workflow artifacts.
-      # Set to false to exercise build/package steps without uploading artifacts.
+      # Upload build and package outputs as workflow artifacts.
+      # Test results and coverage are uploaded separately when tests are enabled.
       publishArtifacts:
-        description: "Upload created artifacts as workflow artifacts"
+        description: "Upload build and package outputs as workflow artifacts"
         type: boolean
         default: true
 
@@ -722,16 +723,22 @@ jobs:
 
           echo "Running vulnerability audit (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
 
-          # Always run full audit and capture JSON — exit code is handled manually
+          # npm also returns a nonzero exit code for findings. Evaluate the JSON
+          # so the workflow can apply its own scope and severity rules.
           AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
 
-          if [ -z "$AUDIT_JSON" ] || [ "$AUDIT_JSON" = "{}" ]; then
-            echo "No audit output returned."
-            exit 0
-          fi
-
-          if ! jq -e '.vulnerabilities' <<<"$AUDIT_JSON" >/dev/null 2>&1; then
-            echo "::warning::npm audit did not return vulnerability data (for example: no package-lock.json). Output: $(jq -c '.error // .' <<<"$AUDIT_JSON" 2>/dev/null || echo "$AUDIT_JSON")"
+          if ! jq -es 'length == 1 and (.[0] | .error == null and (.vulnerabilities | type == "object"))' \
+            <<<"$AUDIT_JSON" >/dev/null 2>&1; then
+            AUDIT_ERROR=$(jq -c 'objects | .error.code // empty' <<<"$AUDIT_JSON" 2>/dev/null || true)
+            MESSAGE="npm audit did not return vulnerability data. Check that an npm lockfile exists and the registry is reachable."
+            if [ -n "$AUDIT_ERROR" ]; then
+              MESSAGE+=" Error code: $AUDIT_ERROR."
+            fi
+            if [ "$AUDIT_FAIL_BUILD" = "true" ]; then
+              echo "::error::$MESSAGE"
+              exit 1
+            fi
+            echo "::warning::$MESSAGE"
             exit 0
           fi
 

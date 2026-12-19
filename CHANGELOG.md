@@ -29,7 +29,7 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
 - `build-dotnet.yml` `additionalDotnetVersions` input (JSON list) to install extra .NET SDKs for multi-targeting
   while `global.json` keeps selecting the active SDK.
 - Local testing with act and actionlint (`Makefile`, `.actrc`, `scripts/setup-local.sh`, `scripts/act.sh`, `.secrets.example`).
-- `.github/pull_request_template.md`, `AGENTS.md`, `.aiassistant` rules.
+- `.github/pull_request_template.md`, `AGENTS.md` rules.
 
 ### Changed
 
@@ -47,6 +47,7 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
 ### Fixed
 
 - `.tar.gz` Docker archives produced by the .NET container build are now loaded and pushed.
+- JavaScript builds with `npmAuditFailBuild: true` fail when `npm audit` cannot produce a vulnerability report.
 
 ## [1.0.0] - 2025-10-24
 

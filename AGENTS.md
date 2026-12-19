@@ -192,7 +192,7 @@ tag:
 - Always pass `version: ${{ needs.<version job>.outputs.json }}` and list the version job in `needs`.
 - Individual values are also available: `needs.<job>.outputs.VERSION_CORE`, `VERSION_SEMVER`, `VERSION_FULLSEMVER`, `VERSION_SHA`, `VERSION_SHORTSHA`, `VERSION_ASSEMBLY`, `VERSION_SEMVER_RELEASE`.
 - Required fields for publishing: `core`, `semver`, `fullSemver`, `sha`, `shortSha`. Build workflows intentionally fail if `publishTargets` is not empty and those values are missing.
-- Set `publishArtifacts: false` to package without uploading (PR validation). Jobs that download artifacts only work when `publishArtifacts` is `true`.
+- Set `publishArtifacts: false` to skip build and package uploads during PR validation. Test results and coverage are uploaded when testing is enabled. Jobs that download build or package outputs require `publishArtifacts: true`.
 
 ## Artifact Names
 

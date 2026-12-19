@@ -46,7 +46,8 @@
 #
 # Artifacts (when publishArtifacts is true):
 #   - dotnet${artifactSuffix}, zip${artifactSuffix}, nuget-packages${artifactSuffix},
-#     efbundle${artifactSuffix}, docker${artifactSuffix}, test-results${artifactSuffix}
+#     efbundle${artifactSuffix}, docker${artifactSuffix}
+# Test artifact (when test is true): test-results${artifactSuffix}
 #
 # Usage:
 #   jobs:
@@ -183,10 +184,10 @@ on:
         type: string
         default: "[]"
 
-      # Upload created artifacts as workflow artifacts.
-      # Set to false to exercise build/package steps without uploading artifacts.
+      # Upload build and package outputs as workflow artifacts.
+      # Test results and coverage are uploaded separately when tests are enabled.
       publishArtifacts:
-        description: "Upload created artifacts as workflow artifacts"
+        description: "Upload build and package outputs as workflow artifacts"
         type: boolean
         default: true
 

@@ -141,7 +141,7 @@ Artifact names are the publish mode plus `artifactSuffix` (the replacement for `
 | build-dotnet     | `dotnet<suffix>` | `zip<suffix>` | `nuget-packages<suffix>` | `docker<suffix>` | `efbundle<suffix>` |
 | build-javascript | `spa<suffix>`    | `zip<suffix>` | `npm-packages<suffix>`   | `docker<suffix>` | –                  |
 
-Test results are uploaded as `test-results<suffix>` and summarized on the run page. With `publishArtifacts: false` everything is built and packaged, but nothing is uploaded (PR validation). Downstream jobs that download artifacts only work when `publishArtifacts` is `true`.
+With `publishArtifacts: false`, the build and packaging steps still run. Downstream jobs that consume build or package outputs require `publishArtifacts: true`. When tests are enabled, the workflow uploads test results and available coverage as `test-results<suffix>` regardless of `publishArtifacts`.
 
 ### Permissions
 
@@ -221,7 +221,7 @@ Each workflow file starts with a header describing purpose, features and usage. 
 | `nugetAuditLevel`          | string  | `high`          | Minimum NuGet audit severity                             |
 | `preBuildArtifacts`        | string  | `[]`            | JSON list of artifacts to download and copy before build |
 | `publishTargets`           | string  | `[]`            | JSON list of publish targets (projects + mode + options) |
-| `publishArtifacts`         | boolean | `true`          | Upload created artifacts as workflow artifacts           |
+| `publishArtifacts`         | boolean | `true`          | Upload build and package outputs as workflow artifacts   |
 | `version`                  | string  | `{}`            | Version JSON from build-version.yml                      |
 | `artifactSuffix`           | string  | `""`            | Suffix appended to artifact names                        |
 | `runsOn`                   | string  | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)           |
@@ -244,14 +244,16 @@ Each workflow file starts with a header describing purpose, features and usage. 
 | `test`              | boolean | `true`          | Run unit tests                                           |
 | `npmAuditEnabled`   | boolean | `true`          | Enable npm vulnerability audit                           |
 | `npmAuditMode`      | string  | `direct`        | npm audit mode: direct or all                            |
-| `npmAuditFailBuild` | boolean | `false`         | Fail the build on npm audit findings                     |
+| `npmAuditFailBuild` | boolean | `false`         | Fail on qualifying npm audit findings or audit errors    |
 | `npmAuditLevel`     | string  | `high`          | Minimum npm audit severity                               |
 | `preBuildArtifacts` | string  | `[]`            | JSON list of artifacts to download and copy before build |
 | `publishTargets`    | string  | `[]`            | JSON list of publish targets (mode + options)            |
-| `publishArtifacts`  | boolean | `true`          | Upload created artifacts as workflow artifacts           |
+| `publishArtifacts`  | boolean | `true`          | Upload build and package outputs as workflow artifacts   |
 | `version`           | string  | `{}`            | Version JSON from build-version.yml                      |
 | `artifactSuffix`    | string  | `""`            | Suffix appended to artifact names                        |
 | `runsOn`            | string  | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)           |
+
+The audit uses `npm audit` for every package manager and requires an npm lockfile. An unavailable audit report fails the build when `npmAuditFailBuild` is enabled. Otherwise, the workflow logs a warning.
 
 | Secret          | Required | Description                                                  |
 | --------------- | -------- | ------------------------------------------------------------ |

@@ -4,11 +4,11 @@
 # Purpose:
 #   Full CI/CD example for the Angular sample project (sample/angular).
 #   Exercises the reusable workflows in this repository end to end:
-#   PR validation (lint, test, build, package without uploads) and CI/CD
+#   PR validation (lint, test, build, package locally) and CI/CD
 #   (build, publish npm + Docker to GitHub Packages, tag, fake deploy).
 #
 # Features:
-#   - PR Build: lint, test, build and package (no artifact uploads)
+#   - PR Build: lint, test, build and package locally, then upload test results
 #   - CI/CD Build: build, publish npm package to GitHub Packages, push Docker
 #     image to GHCR, tag repository, deploy SPA (faked)
 #   - Versioning via run name (default) or GitVersion
@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       prValidation:
-        description: "Run PR validation (lint, test, package without uploads)"
+        description: "Run PR validation (lint, test, and package locally)"
         type: boolean
         default: true
       ciBuild:
@@ -55,7 +55,7 @@ jobs:
   # ============================================================
   # PR Validation
   # Includes lint, tests, version stamping, and all CI build/package targets.
-  # Artifact uploads are disabled.
+  # Test results and available coverage are uploaded.
   # ============================================================
 
   # ----------------------------------------------------------
@@ -71,7 +71,7 @@ jobs:
       # config: GitVersion.yml
 
   # ----------------------------------------------------------
-  # Build, lint, test, and create all CI outputs without uploading artifacts
+  # Build, lint, test, and create all CI outputs locally
   # ----------------------------------------------------------
   build_pr:
     name: "PR: Build"
