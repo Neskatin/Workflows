@@ -32,7 +32,10 @@
 #   - VERSION_SHORTSHA       — Short Git SHA
 #   - VERSION_ASSEMBLY       — Four numeric parts for .NET assemblies
 #   - VERSION_SEMVER_RELEASE — Release-ready version (with or without pre-release tag)
-#   - json                   — {"core","semver","fullSemver","sha","shortSha","assembly","semverRelease"}
+#   - VERSION_PACKAGE        — Version for NuGet/npm packages and Docker tags. Keeps the
+#                              pre-release tag outside main/master so branch builds never
+#                              publish a release version (e.g. 1.2.3-feature.1 or 20260925.2.0)
+#   - json                   — {"core","semver","fullSemver","sha","shortSha","assembly","semverRelease","packageVersion"}
 #                              Pass this to the `version` input of the build/publish/deploy workflows.
 #
 # Usage:
@@ -109,6 +112,9 @@ on:
       VERSION_SEMVER_RELEASE:
         description: "Release-ready version"
         value: ${{ jobs.job_calculate_version.outputs.VERSION_SEMVER_RELEASE }}
+      VERSION_PACKAGE:
+        description: "Package and image tag version"
+        value: ${{ jobs.job_calculate_version.outputs.VERSION_PACKAGE }}
       json:
         description: "All version values as one JSON object"
         value: ${{ jobs.job_calculate_version.outputs.json }}
@@ -130,6 +136,7 @@ jobs:
       VERSION_SHORTSHA: ${{ steps.runname.outputs.VERSION_SHORTSHA || steps.gitversion.outputs.VERSION_SHORTSHA }}
       VERSION_ASSEMBLY: ${{ steps.runname.outputs.VERSION_ASSEMBLY || steps.gitversion.outputs.VERSION_ASSEMBLY }}
       VERSION_SEMVER_RELEASE: ${{ steps.runname.outputs.VERSION_SEMVER_RELEASE || steps.gitversion.outputs.VERSION_SEMVER_RELEASE }}
+      VERSION_PACKAGE: ${{ steps.runname.outputs.VERSION_PACKAGE || steps.gitversion.outputs.VERSION_PACKAGE }}
       json: ${{ steps.runname.outputs.json || steps.gitversion.outputs.json }}
 
     steps:
@@ -201,11 +208,12 @@ jobs:
             echo "VERSION_SHORTSHA=$shortSha"
             echo "VERSION_ASSEMBLY=$assembly"
             echo "VERSION_SEMVER_RELEASE=$RUN_NAME"
+            echo "VERSION_PACKAGE=$core"
             echo "json=$(jq -nc \
               --arg core "$core" --arg semver "$RUN_NAME" --arg fullSemver "$RUN_NAME" \
               --arg sha "$SOURCE_SHA" --arg shortSha "$shortSha" --arg assembly "$assembly" \
-              --arg semverRelease "$RUN_NAME" \
-              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease}')"
+              --arg semverRelease "$RUN_NAME" --arg packageVersion "$core" \
+              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease, packageVersion: $packageVersion}')"
           } >> "$GITHUB_OUTPUT"
 
           echo ""
@@ -217,6 +225,7 @@ jobs:
           echo "Full SemVer:      $RUN_NAME"
           echo "Assembly Version: $assembly"
           echo "Release Version:  $RUN_NAME"
+          echo "Package Version:  $core"
           echo "Git SHA:          $SOURCE_SHA"
           echo "Short SHA:        $shortSha"
           echo "=============================================================================="
@@ -406,11 +415,12 @@ jobs:
             echo "VERSION_SHORTSHA=$shortsha"
             echo "VERSION_ASSEMBLY=$majorMinorPatch.0"
             echo "VERSION_SEMVER_RELEASE=$semverRelease"
+            echo "VERSION_PACKAGE=$semverRelease"
             echo "json=$(jq -nc \
               --arg core "$majorMinorPatch" --arg semver "$semver" --arg fullSemver "$fullsemver" \
               --arg sha "$sha" --arg shortSha "$shortsha" --arg assembly "$majorMinorPatch.0" \
-              --arg semverRelease "$semverRelease" \
-              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease}')"
+              --arg semverRelease "$semverRelease" --arg packageVersion "$semverRelease" \
+              '{core: $core, semver: $semver, fullSemver: $fullSemver, sha: $sha, shortSha: $shortSha, assembly: $assembly, semverRelease: $semverRelease, packageVersion: $packageVersion}')"
           } >> "$GITHUB_OUTPUT"
 
           # Display calculated versions
@@ -424,6 +434,7 @@ jobs:
           echo "Full SemVer:      $fullsemver"
           echo "Assembly Version: $majorMinorPatch.0"
           echo "Release Version:  $semverRelease"
+          echo "Package Version:  $semverRelease"
           echo "Git SHA:          $sha"
           echo "Short SHA:        $shortsha"
           echo "=============================================================================="

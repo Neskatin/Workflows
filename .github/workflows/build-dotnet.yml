@@ -194,6 +194,7 @@ on:
       # Version JSON emitted by build-version.yml (`json` output).
       # Required when publishTargets is not empty and publishArtifacts is true.
       # Expected keys: core, semver, fullSemver, sha, shortSha, assembly
+      # Optional key: packageVersion (NuGet package version; falls back to core)
       version:
         description: "Version JSON from build-version.yml"
         type: string
@@ -324,11 +325,13 @@ jobs:
             echo "SEMVER_SHA=$(jq -r '.sha // ""' <<<"$version")"
             echo "SEMVER_SHORTSHA=$(jq -r '.shortSha // ""' <<<"$version")"
             echo "ASSEMBLY_VERSION=$(jq -r '.assembly // ""' <<<"$version")"
+            echo "PACKAGE_VERSION=$(jq -r '.packageVersion // .core // ""' <<<"$version")"
           } >> "$GITHUB_ENV"
 
           # Download pattern for pre-build artifacts: name or {name1,name2}
           prebuildCount=$(jq 'length' <<<"$prebuild")
-          if [ "$prebuildCount" -eq 1 ]; then
+          # Several entries can share one artifact; a single-name brace pattern would not match
+          if [ "$(jq '[.[].artifactName] | unique | length' <<<"$prebuild")" -eq 1 ]; then
             prebuildPattern=$(jq -r '.[0].artifactName' <<<"$prebuild")
           else
             prebuildPattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$prebuild")}"
@@ -597,21 +600,61 @@ jobs:
 
       # ------------------------------------------------------------
       # Restore .NET Local Tools
+      # Restores the local tool manifest when one exists (searched
+      # from rootDirectory up to the repository root, like dotnet).
+      # Only the tools needed by enabled steps are required:
+      #   - nuget-license   when lint is enabled
+      #   - reportgenerator when test is enabled
       # ------------------------------------------------------------
       - name: Restore .NET local tools
         working-directory: ${{ inputs.rootDirectory }}
+        env:
+          LINT: ${{ inputs.lint }}
+          TEST: ${{ inputs.test }}
         run: |
           set -euo pipefail
 
-          echo "Restoring .NET local tools..."
-          dotnet tool restore
+          MANIFEST=""
+          dir="$PWD"
+          while :; do
+            if [ -f "$dir/.config/dotnet-tools.json" ]; then
+              MANIFEST="$dir/.config/dotnet-tools.json"
+            elif [ -f "$dir/dotnet-tools.json" ]; then
+              MANIFEST="$dir/dotnet-tools.json"
+            fi
+            if [ -n "$MANIFEST" ] || [ "$dir" = "$GITHUB_WORKSPACE" ] || [ "$dir" = "/" ]; then
+              break
+            fi
+            dir=$(dirname "$dir")
+          done
 
-          if ! dotnet tool list --local | grep -q "nuget-license"; then
-            echo "::error::nuget-license is not listed in dotnet-tools.json. Please add it with: dotnet tool install nuget-license"
-            exit 1
+          if [ -n "$MANIFEST" ]; then
+            echo "Restoring .NET local tools from: $MANIFEST"
+            dotnet tool restore
+          else
+            echo "No .NET local tool manifest found."
           fi
 
-          echo "nuget-license found in local tools."
+          require_tool() {
+            local command="$1" package="$2" reason="$3"
+            if [ -z "$MANIFEST" ] || ! jq -e --arg c "$command" 'any(.tools[]; (.commands // []) | index($c))' "$MANIFEST" >/dev/null; then
+              echo "::error::$command is required when $reason. Add it to the local tool manifest with: dotnet tool install $package"
+              return 1
+            fi
+            echo "$command found in local tools."
+          }
+
+          error=0
+          if [ "$LINT" = "true" ]; then
+            require_tool nuget-license nuget-license "lint is enabled" || error=1
+          fi
+          if [ "$TEST" = "true" ]; then
+            require_tool reportgenerator dotnet-reportgenerator-globaltool "test is enabled" || error=1
+          fi
+
+          if [ "$error" -ne 0 ]; then
+            exit 1
+          fi
 
       # ------------------------------------------------------------
       # Restore NuGet Dependencies
@@ -926,6 +969,8 @@ jobs:
 
           # ------------------------------------------------------------
           # Publish: nuget
+          # The package version is version.packageVersion, which keeps
+          # the pre-release tag on branch builds (GitVersion).
           # Packages get RepositoryUrl set to this GitHub repository when
           # the project does not define one, so GitHub Packages links them.
           # ------------------------------------------------------------
@@ -935,8 +980,8 @@ jobs:
             mkdir -p "$PACKAGE_DIR"
 
             local PACK_ARGS=(-c Release -o "$PACKAGE_DIR" --no-restore --no-build)
-            if [ -n "$SEMVER_CORE" ]; then
-              PACK_ARGS+=("-p:PackageVersion=$SEMVER_CORE")
+            if [ -n "$PACKAGE_VERSION" ]; then
+              PACK_ARGS+=("-p:PackageVersion=$PACKAGE_VERSION")
             fi
 
             if [ "$include_symbols" = "true" ]; then

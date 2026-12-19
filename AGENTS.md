@@ -168,6 +168,8 @@ publish_docker:
     version: ${{ needs.version.outputs.json }}
 ```
 
+When one Docker artifact contains several image archives (e.g. two `docker` targets in `build-dotnet.yml`), add `archive` per `images` entry: `[{"artifactName": "docker_ci", "imageName": "my-api", "archive": "myapi.tar.gz"}]`. `build-dotnet.yml` names archives `<lowercase assembly name>.tar.gz` by default.
+
 GitHub Packages rules to keep in mind:
 
 - npm package names must be scoped to the lowercase repository owner (`@neskatin/...`).
@@ -190,7 +192,8 @@ tag:
 ## Version Wiring Rules
 
 - Always pass `version: ${{ needs.<version job>.outputs.json }}` and list the version job in `needs`.
-- Individual values are also available: `needs.<job>.outputs.VERSION_CORE`, `VERSION_SEMVER`, `VERSION_FULLSEMVER`, `VERSION_SHA`, `VERSION_SHORTSHA`, `VERSION_ASSEMBLY`, `VERSION_SEMVER_RELEASE`.
+- Individual values are also available: `needs.<job>.outputs.VERSION_CORE`, `VERSION_SEMVER`, `VERSION_FULLSEMVER`, `VERSION_SHA`, `VERSION_SHORTSHA`, `VERSION_ASSEMBLY`, `VERSION_SEMVER_RELEASE`, `VERSION_PACKAGE`.
+- NuGet/npm package versions and Docker version tags use `packageVersion` (falls back to `core`). With `versionSource: semver` it keeps the pre-release tag outside `main`/`master`, so branch builds never publish a release version. npm pre-releases are published under the `prereleaseTag` dist-tag (default `next`).
 - Required fields for publishing: `core`, `semver`, `fullSemver`, `sha`, `shortSha`. Build workflows intentionally fail if `publishTargets` is not empty and those values are missing.
 - Set `publishArtifacts: false` to skip build and package uploads during PR validation. Test results and coverage are uploaded when testing is enabled. Jobs that download build or package outputs require `publishArtifacts: true`.
 
@@ -210,7 +213,7 @@ Both upload test results as `test-results<suffix>`. When a later job downloads a
 
 - A `.sln` or `.slnx` in `rootDirectory`.
 - `global.json` because `build-dotnet.yml` uses `actions/setup-dotnet` with `global-json-file`.
-- A local tool manifest containing `nuget-license` when `lint: true`.
+- A local tool manifest containing `nuget-license` when `lint: true` and `dotnet-reportgenerator-globaltool` when `test: true`.
 - License config files such as `license-whitelist.json`; see `sample/dotnet`.
 - `GitVersion.yml` when using `versionSource: semver`.
 - For `testRunner: mtp`, a .NET 10 SDK, `global.json` with `test.runner` set to `Microsoft.Testing.Platform`, MTP-enabled test projects, and packages such as `Microsoft.Testing.Extensions.TrxReport` and `Microsoft.Testing.Extensions.CodeCoverage` aligned to the same MTP major version as the test framework.

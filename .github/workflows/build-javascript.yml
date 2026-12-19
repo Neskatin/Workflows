@@ -161,6 +161,7 @@ on:
       # Version JSON emitted by build-version.yml (`json` output).
       # Required when publishTargets is not empty and publishArtifacts is true.
       # Expected keys: core, semver, fullSemver, sha, shortSha
+      # Optional key: packageVersion (package.json version; falls back to core)
       version:
         description: "Version JSON from build-version.yml"
         type: string
@@ -296,11 +297,13 @@ jobs:
             echo "SEMVER_FULLSEMVER=$(jq -r '.fullSemver // ""' <<<"$version")"
             echo "SEMVER_SHA=$(jq -r '.sha // ""' <<<"$version")"
             echo "SEMVER_SHORTSHA=$(jq -r '.shortSha // ""' <<<"$version")"
+            echo "PACKAGE_VERSION=$(jq -r '.packageVersion // .core // ""' <<<"$version")"
             echo "ARTIFACTS_DIR=$RUNNER_TEMP/artifacts"
           } >> "$GITHUB_ENV"
 
           prebuildCount=$(jq 'length' <<<"$prebuild")
-          if [ "$prebuildCount" -eq 1 ]; then
+          # Several entries can share one artifact; a single-name brace pattern would not match
+          if [ "$(jq '[.[].artifactName] | unique | length' <<<"$prebuild")" -eq 1 ]; then
             prebuildPattern=$(jq -r '.[0].artifactName' <<<"$prebuild")
           else
             prebuildPattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$prebuild")}"
@@ -421,6 +424,8 @@ jobs:
 
       # ------------------------------------------------------------
       # Update Version in package.json (When Supplied)
+      # Uses version.packageVersion, which keeps the pre-release tag
+      # on branch builds (GitVersion).
       # ------------------------------------------------------------
       - name: Update version in package.json
         if: steps.cfg.outputs.targetCount != '0'
@@ -428,17 +433,17 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [ -z "$SEMVER_CORE" ]; then
+          if [ -z "$PACKAGE_VERSION" ]; then
             echo "No version supplied; keeping package.json unchanged."
             exit 0
           fi
 
-          echo "Updating package version to: $SEMVER_CORE"
+          echo "Updating package version to: $PACKAGE_VERSION"
 
           find . -name "package.json" -type f \
             -not -path "*/node_modules/*" | while read -r file; do
             echo "Processing: $file"
-            sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$SEMVER_CORE\"/g" "$file"
+            sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$PACKAGE_VERSION\"/g" "$file"
 
             echo "Updated version:"
             grep "\"version\":" "$file" || true

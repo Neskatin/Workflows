@@ -15,16 +15,19 @@
 #   - Loads images via `docker load`
 #   - Adds the org.opencontainers.image.source label so GHCR links the
 #     package to this repository (inherits repository access and visibility)
-#   - Generates version tags, branch tags, latest, and PR tags
+#   - Generates version tags, branch tags, latest, and PR tags. The version
+#     tag is version.packageVersion, so branch builds (GitVersion) push
+#     pre-release tags (e.g. 1.2.3-feature.1) and never a release tag
 #   - Pushes tagged images to the registry
-#   - Supports multiple image artifacts in a single job
+#   - Supports multiple image artifacts in a single job, and multiple
+#     image archives in one artifact (select each one with `archive`)
 #
 # Notes:
 #   - For ghcr.io the calling job must grant `packages: write` and `contents: read`.
 #   - Other registries: set `registry` and pass registryUsername/registryPassword.
 #
 # Inputs:
-#   - images (JSON list of { artifactName, imageName })
+#   - images (JSON list of { artifactName, imageName, archive? })
 #   - registry
 #   - owner
 #   - version (JSON from build-version.yml `json` output; required)
@@ -47,7 +50,8 @@
 #       with:
 #         images: >-
 #           [
-#             {"artifactName": "docker_api", "imageName": "my-api"},
+#             {"artifactName": "docker_ci", "imageName": "my-api", "archive": "myapi.tar.gz"},
+#             {"artifactName": "docker_ci", "imageName": "my-worker", "archive": "myworker.tar.gz"},
 #             {"artifactName": "docker_web", "imageName": "my-web"}
 #           ]
 #         version: ${{ needs.version.outputs.json }}
@@ -62,6 +66,11 @@ on:
       # Each entry defines:
       #   - artifactName: workflow artifact name from the build job (e.g. 'docker_api')
       #   - imageName: target image name in the registry (e.g. 'my-api')
+      #   - archive (optional): archive file name or glob inside the artifact
+      #     (e.g. 'myapi.tar.gz'). Required when the artifact contains more than
+      #     one image archive. build-dotnet.yml writes one '<containerrepository>.tar.gz'
+      #     per docker project (lowercase assembly name by default); build-javascript.yml
+      #     writes '<imageName>-<version>.tar'.
       images:
         description: "JSON list of Docker images to publish"
         type: string
@@ -81,6 +90,7 @@ on:
 
       # Version JSON emitted by build-version.yml (`json` output).
       # Expected keys: core, semver, fullSemver, sha, shortSha
+      # Optional key: packageVersion (version tag; falls back to core)
       version:
         description: "Version JSON from build-version.yml"
         type: string
@@ -154,6 +164,9 @@ jobs:
           elif ! jq -e 'all(.[]; (.artifactName // "") != "" and (.imageName // "") != "")' <<<"$images" >/dev/null; then
             echo "::error::Every images entry requires artifactName and imageName."
             error=1
+          elif ! jq -e 'all(.[]; (.archive // "") | type == "string")' <<<"$images" >/dev/null; then
+            echo "::error::images[].archive must be a string (archive file name or glob)."
+            error=1
           fi
 
           if ! jq -e 'type == "object"' <<<"$version" >/dev/null 2>&1; then
@@ -181,10 +194,12 @@ jobs:
             echo "SEMVER_CORE=$(jq -r '.core' <<<"$version")"
             echo "SEMVER_SEMVER=$(jq -r '.semver' <<<"$version")"
             echo "SEMVER_SHA=$(jq -r '.sha' <<<"$version")"
+            echo "PACKAGE_VERSION=$(jq -r '.packageVersion // .core' <<<"$version")"
             echo "REGISTRY_OWNER=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')"
           } >> "$GITHUB_ENV"
 
-          if [ "$(jq 'length' <<<"$images")" -eq 1 ]; then
+          # Several entries can share one artifact; a single-name brace pattern would not match
+          if [ "$(jq '[.[].artifactName] | unique | length' <<<"$images")" -eq 1 ]; then
             pattern=$(jq -r '.[0].artifactName' <<<"$images")
           else
             pattern="{$(jq -r '[.[].artifactName] | unique | join(",")' <<<"$images")}"
@@ -215,7 +230,7 @@ jobs:
 
       # ============================================================
       # Images Loop
-      # Loads each artifact, labels, retags, and pushes.
+      # Loads the selected archive of each entry, labels, retags, and pushes.
       # ============================================================
       - name: Load, tag, and push images
         env:
@@ -238,6 +253,7 @@ jobs:
 
           while IFS= read -r image; do
             ARTIFACT_NAME=$(jq -r '.artifactName' <<<"$image")
+            ARCHIVE_PATTERN=$(jq -r '.archive // ""' <<<"$image")
             IMAGE_NAME=$(jq -r '.imageName' <<<"$image" | tr '[:upper:]' '[:lower:]')
             ARTIFACT_DIR="$RUNNER_TEMP/images/$ARTIFACT_NAME"
             IMAGE_BASE="${DOCKER_REGISTRY}/${REGISTRY_OWNER}/${IMAGE_NAME}"
@@ -246,24 +262,35 @@ jobs:
             echo "Artifact dir:     $ARTIFACT_DIR"
             echo "Image base:       $IMAGE_BASE"
 
-            # Load all archives from the artifact directory
-            SOURCE_IMAGE=""
-            while IFS= read -r archive; do
-              echo "Loading: $archive"
-              LOAD_OUTPUT=$(docker load -i "$archive")
-              echo "$LOAD_OUTPUT"
+            # Select exactly one archive: the `archive` pattern, or the only archive in the artifact
+            if [ -n "$ARCHIVE_PATTERN" ]; then
+              mapfile -t ARCHIVES < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f -name "$ARCHIVE_PATTERN" | sort)
+            else
+              mapfile -t ARCHIVES < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f \( -name "*.tar" -o -name "*.tar.gz" -o -name "*.tgz" \) | sort)
+            fi
 
-              LOADED_REF=$(sed -nE 's/^Loaded image: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
-              if [ -z "$LOADED_REF" ]; then
-                LOADED_REF=$(sed -nE 's/^Loaded image ID: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
-              fi
-              if [ -n "$LOADED_REF" ]; then
-                SOURCE_IMAGE="$LOADED_REF"
-              fi
-            done < <(find "$ARTIFACT_DIR" -maxdepth 1 -type f \( -name "*.tar" -o -name "*.tar.gz" -o -name "*.tgz" \) | sort)
+            if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+              echo "::error::No image archive${ARCHIVE_PATTERN:+ matching '$ARCHIVE_PATTERN'} found in artifact '$ARTIFACT_NAME'."
+              ls -la "$ARTIFACT_DIR" || true
+              exit 1
+            fi
+            if [ "${#ARCHIVES[@]}" -gt 1 ]; then
+              echo "::error::Artifact '$ARTIFACT_NAME' contains ${#ARCHIVES[@]} image archives${ARCHIVE_PATTERN:+ matching '$ARCHIVE_PATTERN'}. Set 'archive' on the images entry for '$IMAGE_NAME' to one of:"
+              printf '  %s\n' "${ARCHIVES[@]##*/}"
+              exit 1
+            fi
 
+            ARCHIVE="${ARCHIVES[0]}"
+            echo "Loading: $ARCHIVE"
+            LOAD_OUTPUT=$(docker load -i "$ARCHIVE")
+            echo "$LOAD_OUTPUT"
+
+            SOURCE_IMAGE=$(sed -nE 's/^Loaded image: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
             if [ -z "$SOURCE_IMAGE" ]; then
-              echo "::error::No Docker images were loaded from artifact '$ARTIFACT_NAME'"
+              SOURCE_IMAGE=$(sed -nE 's/^Loaded image ID: (.*)$/\1/p' <<<"$LOAD_OUTPUT" | head -n 1)
+            fi
+            if [ -z "$SOURCE_IMAGE" ]; then
+              echo "::error::No Docker image was loaded from '$ARCHIVE'"
               exit 1
             fi
             echo "Source image: $SOURCE_IMAGE"
@@ -279,15 +306,15 @@ jobs:
               SOURCE_IMAGE="${IMAGE_BASE}:labeled"
             fi
 
-            # Build tag list
+            # Build tag list. The version tag is the package version, which keeps
+            # the pre-release tag on branch builds, so a release tag like 1.2.3
+            # is only pushed by release builds.
             TAGS=()
             if [ "$BRANCH_NAME" = "$DEFAULT_BRANCH" ]; then
               TAGS+=("${IMAGE_BASE}:latest")
             fi
-            if [ -n "$SEMVER_CORE" ]; then
-              TAGS+=("${IMAGE_BASE}:${SEMVER_CORE}")
-            fi
-            if [ -n "$SEMVER_SEMVER" ] && [ "$SEMVER_SEMVER" != "$SEMVER_CORE" ]; then
+            TAGS+=("${IMAGE_BASE}:${PACKAGE_VERSION}")
+            if [ -n "$SEMVER_SEMVER" ] && [ "$SEMVER_SEMVER" != "$PACKAGE_VERSION" ]; then
               TAGS+=("${IMAGE_BASE}:${SEMVER_SEMVER}")
             fi
             TAGS+=("${IMAGE_BASE}:${BRANCH_NAME}-${SHORT_SHA}")
@@ -314,7 +341,7 @@ jobs:
             echo "=============================================================================="
             echo "Registry:  $DOCKER_REGISTRY"
             echo "Image:     $IMAGE_BASE"
-            echo "Version:   $SEMVER_CORE"
+            echo "Version:   $PACKAGE_VERSION"
             echo ""
             echo "Pull command:"
             echo "  docker pull ${TAGS[0]}"

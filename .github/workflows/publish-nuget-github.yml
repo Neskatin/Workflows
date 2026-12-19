@@ -74,7 +74,7 @@ on:
       dotnetVersion:
         description: ".NET SDK version"
         type: string
-        default: "8.x"
+        default: "10.x"
 
       # Optional GitHub environment (approvals, secrets, deployment history).
       # Leave empty to run without an environment.

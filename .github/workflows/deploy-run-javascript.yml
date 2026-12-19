@@ -38,7 +38,7 @@
 #       with:
 #         artifactName: 'load-tests'
 #         rootDirectory: '.'
-#         nodeVersion: '20.x'
+#         nodeVersion: '24.x'
 #         packageManager: 'npm'
 #         commands: |
 #           npx k6 run smoke.js --env BASE_URL=${{ vars.APP_URL }}
@@ -65,7 +65,7 @@ on:
       nodeVersion:
         description: "Node.js version"
         type: string
-        default: "20.x"
+        default: "24.x"
 
       # Package manager command runner to prepare.
       # Supported values: pnpm, npm, yarn, bun

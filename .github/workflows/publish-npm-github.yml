@@ -14,6 +14,8 @@
 #   - Downloads npm package artifacts from a prior job of the same run
 #   - Validates that every package is scoped to the GitHub Packages owner
 #   - Publishes npm tarballs to GitHub Packages
+#   - Publishes pre-release versions (e.g. 1.2.3-feature.1) under a separate
+#     dist-tag so `latest` always points to a release
 #   - Supports multiple package managers: pnpm, npm, yarn, bun
 #   - Exposes resolved Node.js and package manager versions as outputs
 #   - Optional GitHub environment for approvals and deployment history
@@ -29,6 +31,7 @@
 #   - artifactName
 #   - scope
 #   - packageManager (pnpm | npm | yarn | bun)
+#   - prereleaseTag
 #   - nodeVersion
 #   - environment
 #   - runsOn
@@ -50,7 +53,7 @@
 #       with:
 #         artifactName: 'npm-packages_ci'
 #         packageManager: 'pnpm'
-#         nodeVersion: '20.x'
+#         nodeVersion: '24.x'
 # =============================================================================
 
 name: Publish - npm to GitHub Packages
@@ -77,11 +80,18 @@ on:
         type: string
         default: "pnpm"
 
+      # npm dist-tag for pre-release versions (versions containing '-').
+      # Release versions are published with the default 'latest' tag.
+      prereleaseTag:
+        description: "npm dist-tag for pre-release versions"
+        type: string
+        default: "next"
+
       # Node.js version to install (this job has no repository checkout)
       nodeVersion:
         description: "Node.js version"
         type: string
-        default: "20.x"
+        default: "24.x"
 
       # Optional GitHub environment (approvals, secrets, deployment history).
       # Leave empty to run without an environment.
@@ -308,6 +318,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         env:
           NODE_AUTH_TOKEN: ${{ secrets.token || github.token }}
+          PRERELEASE_TAG: ${{ inputs.prereleaseTag }}
         run: |
           set -euo pipefail
 
@@ -315,13 +326,25 @@ jobs:
 
           while IFS= read -r package; do
             PACKAGE_NAME=$(basename "$package")
+            PACKAGE_VERSION=$(tar -xOf "$package" package/package.json | jq -r '.version // ""')
             echo ""
             echo "Publishing: $PACKAGE_NAME"
 
+            # Keep pre-release versions off the 'latest' dist-tag
+            TAG_ARGS=()
+            if [[ "$PACKAGE_VERSION" == *-* ]]; then
+              if [ -z "$PRERELEASE_TAG" ]; then
+                echo "::error::$PACKAGE_NAME has pre-release version $PACKAGE_VERSION but prereleaseTag is empty."
+                exit 1
+              fi
+              echo "Pre-release version $PACKAGE_VERSION -> dist-tag '$PRERELEASE_TAG'"
+              TAG_ARGS=(--tag "$PRERELEASE_TAG")
+            fi
+
             case "$PKG_MANAGER" in
-              pnpm) pnpm publish "$package" --no-git-checks --registry "$REGISTRY_URL" ;;
-              bun)  NPM_CONFIG_TOKEN="$NODE_AUTH_TOKEN" bun publish "$package" --registry "$REGISTRY_URL" ;;
-              *)    npm publish "$package" --registry "$REGISTRY_URL" ;;
+              pnpm) pnpm publish "$package" --no-git-checks --registry "$REGISTRY_URL" "${TAG_ARGS[@]}" ;;
+              bun)  NPM_CONFIG_TOKEN="$NODE_AUTH_TOKEN" bun publish "$package" --registry "$REGISTRY_URL" "${TAG_ARGS[@]}" ;;
+              *)    npm publish "$package" --registry "$REGISTRY_URL" "${TAG_ARGS[@]}" ;;
             esac
 
             echo "Successfully published: $PACKAGE_NAME"

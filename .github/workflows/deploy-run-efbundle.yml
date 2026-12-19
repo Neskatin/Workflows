@@ -16,6 +16,7 @@
 #   - Optionally signs in to Azure (azure/login, OIDC) before capture and
 #     migration so identity-aware connection strings can resolve credentials
 #   - Captures the current (pre-migration) EF Core migration as job output
+#     ('0' for a fresh database without __EFMigrationsHistory)
 #   - Passes the full connection string to the bundle unchanged
 #
 # Notes:
@@ -319,7 +320,8 @@ jobs:
               echo "::add-mask::$password"
             fi
 
-            query="SET NOCOUNT ON; SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
+            # Returns no rows when the history table does not exist yet (fresh database)
+            query="SET NOCOUNT ON; IF OBJECT_ID(N'[__EFMigrationsHistory]', N'U') IS NOT NULL SELECT TOP (1) [MigrationId] FROM [__EFMigrationsHistory] ORDER BY [MigrationId] DESC;"
 
             if [ -n "$username" ]; then
               sqlcmd -b -r 1 -h -1 -W -C -S "$server" -d "$database" -U "$username" -P "$password" -Q "$query"
@@ -334,7 +336,8 @@ jobs:
               exit 1
             fi
 
-            local host port database username password query
+            local host port database username password query exists_query exists
+            exists_query="select to_regclass('\"__EFMigrationsHistory\"') is not null;"
             query="select \"MigrationId\" from \"__EFMigrationsHistory\" order by \"MigrationId\" desc limit 1;"
             host="$(get_first_connection_value 'Host' 'Server' 'Data Source' || true)"
             port="$(get_first_connection_value 'Port' || true)"
@@ -346,19 +349,30 @@ jobs:
               echo "::add-mask::$password"
             fi
 
-            if [ -n "$host" ] && [ -n "$database" ]; then
-              psql_args=(-tA --host="$host" --dbname="$database" -c "$query")
-              if [ -n "$port" ]; then
-                psql_args+=(--port="$port")
-              fi
-              if [ -n "$username" ]; then
-                psql_args+=(--username="$username")
-              fi
+            run_psql() {
+              if [ -n "$host" ] && [ -n "$database" ]; then
+                local psql_args=(-tA -v ON_ERROR_STOP=1 --host="$host" --dbname="$database" -c "$1")
+                if [ -n "$port" ]; then
+                  psql_args+=(--port="$port")
+                fi
+                if [ -n "$username" ]; then
+                  psql_args+=(--username="$username")
+                fi
 
-              PGPASSWORD="$password" psql "${psql_args[@]}"
-            else
-              psql "$CONNECTION_STRING" -tA -c "$query"
+                PGPASSWORD="$password" psql "${psql_args[@]}"
+              else
+                psql "$CONNECTION_STRING" -tA -v ON_ERROR_STOP=1 -c "$1"
+              fi
+            }
+
+            # A fresh database has no history table yet
+            exists="$(run_psql "$exists_query" | tr -d '[:space:]')"
+            if [ "$exists" != "t" ]; then
+              echo "__EFMigrationsHistory does not exist yet." >&2
+              return 0
             fi
+
+            run_psql "$query"
           }
 
           read_mysql_current_migration() {
@@ -379,18 +393,31 @@ jobs:
               exit 1
             fi
 
+            local exists_query exists
+            exists_query="select count(*) from information_schema.tables where table_schema = database() and table_name = '__EFMigrationsHistory';"
             query="select \`MigrationId\` from \`__EFMigrationsHistory\` order by \`MigrationId\` desc limit 1;"
 
-            mysql_args=(--batch --skip-column-names --host="$host" --database="$database" --execute="$query")
-            if [ -n "$port" ]; then
-              mysql_args+=(--port="$port")
-            fi
-            if [ -n "$username" ]; then
-              mysql_args+=(--user="$username")
+            run_mysql() {
+              local mysql_args=(--batch --skip-column-names --host="$host" --database="$database" --execute="$1")
+              if [ -n "$port" ]; then
+                mysql_args+=(--port="$port")
+              fi
+              if [ -n "$username" ]; then
+                mysql_args+=(--user="$username")
+              fi
+
+              # Pass the password via environment instead of the command line
+              MYSQL_PWD="$password" mysql "${mysql_args[@]}"
+            }
+
+            # A fresh database has no history table yet
+            exists="$(run_mysql "$exists_query" | tr -d '[:space:]')"
+            if [ "$exists" = "0" ]; then
+              echo "__EFMigrationsHistory does not exist yet." >&2
+              return 0
             fi
 
-            # Pass the password via environment instead of the command line
-            MYSQL_PWD="$password" mysql "${mysql_args[@]}"
+            run_mysql "$query"
           }
 
           OUTPUT_FILE="$RUNNER_TEMP/efbundle-current-migration.txt"

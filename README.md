@@ -38,7 +38,7 @@ GitHub only allows reusable workflows directly in `.github/workflows/`, so the A
 - GitHub Actions enabled on the consuming repository.
 - Linux runners (GitHub-hosted `ubuntu-latest` or self-hosted with `bash`, `git`, `jq`, `curl`, `zip`, Docker for docker targets).
 - `GitVersion.yml` when `versionSource: semver` is selected.
-- For .NET builds: a `.sln`/`.slnx` in `rootDirectory`, `global.json` (used by `actions/setup-dotnet`), and a local tool manifest with `nuget-license` when `lint: true`. Multi-targeted projects can install extra SDKs/runtimes via `additionalDotnetVersions`; `global.json` keeps selecting the active SDK. MTP test runs (`testRunner: mtp`) require a .NET 10 SDK, MTP-enabled test projects, and `global.json` with `test.runner` set to `Microsoft.Testing.Platform`.
+- For .NET builds: a `.sln`/`.slnx` in `rootDirectory`, `global.json` (used by `actions/setup-dotnet`), and a local tool manifest with `nuget-license` when `lint: true` and `dotnet-reportgenerator-globaltool` when `test: true`. Multi-targeted projects can install extra SDKs/runtimes via `additionalDotnetVersions`; `global.json` keeps selecting the active SDK. MTP test runs (`testRunner: mtp`) require a .NET 10 SDK, MTP-enabled test projects, and `global.json` with `test.runner` set to `Microsoft.Testing.Platform`.
 - For JavaScript builds: `.nvmrc` and `package.json` plus lockfile in `rootDirectory`. `pnpm`, `npm`, `yarn`, and `bun` are supported; `package.json` `packageManager` wins over the `packageManager` input.
 
 ## Usage
@@ -122,12 +122,12 @@ Reusable workflow inputs can only be `string`, `boolean`, or `number`, so the Az
 
 | Input                      | Workflow(s)                                                                | Shape                                                                                                                                                                 |
 | -------------------------- | -------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `version`                  | build-dotnet, build-javascript, publish-docker-ghcr, deploy-tag-repository | `${{ needs.<version job>.outputs.json }}` → `{core, semver, fullSemver, sha, shortSha, assembly, semverRelease}`                                                      |
+| `version`                  | build-dotnet, build-javascript, publish-docker-ghcr, deploy-tag-repository | `${{ needs.<version job>.outputs.json }}` → `{core, semver, fullSemver, sha, shortSha, assembly, semverRelease, packageVersion}`                                      |
 | `publishTargets`           | build-dotnet                                                               | `[{projects, mode: standard\|zip\|nuget\|docker\|efbundle, includeSymbols?, startupProject?, context?, framework?, runtime?, selfContained?, noBuild?, outputName?}]` |
 | `publishTargets`           | build-javascript                                                           | `[{mode: standard\|zip\|npm\|docker, outputPath?, packageName?, dockerfile?, imageName?, additionalFiles?: []}]`                                                      |
 | `preBuildArtifacts`        | build-dotnet, build-javascript                                             | `[{artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite?}]`                                                                               |
 | `additionalDotnetVersions` | build-dotnet                                                               | `["8.0.x", "9.0.x"]` — installed next to the `global.json` SDK, which stays active                                                                                    |
-| `images`                   | publish-docker-ghcr                                                        | `[{artifactName, imageName}]`                                                                                                                                         |
+| `images`                   | publish-docker-ghcr                                                        | `[{artifactName, imageName, archive?}]` — `archive` (file name or glob) is required when one artifact holds several image archives                                    |
 | `tags`                     | deploy-tag-repository                                                      | `[{prefix?, useVersionCore?, annotated?, force?, customTag?}]`                                                                                                        |
 
 Build workflows fail early when `publishTargets` is not empty and the version fields are missing.
@@ -303,6 +303,7 @@ The audit uses `npm audit` for every package manager and requires an npm lockfil
 | `VERSION_SHORTSHA`       | Short Git SHA                         |
 | `VERSION_ASSEMBLY`       | Four-part .NET assembly version       |
 | `VERSION_SEMVER_RELEASE` | Release-ready version                 |
+| `VERSION_PACKAGE`        | Package and image tag version         |
 | `json`                   | All version values as one JSON object |
 
 #### `deploy-run-dotnet.yml`
@@ -312,7 +313,7 @@ The audit uses `npm audit` for every package manager and requires an npm lockfil
 | `artifactName`  | string | `dotnet`        | Artifact name containing the published console app |
 | `projectName`   | string | _required_      | Name of the console app project                    |
 | `arguments`     | string | `""`            | Arguments for the console app                      |
-| `dotnetVersion` | string | `8.x`           | .NET SDK version                                   |
+| `dotnetVersion` | string | `10.x`          | .NET SDK version                                   |
 | `environment`   | string | `""`            | GitHub environment name                            |
 | `runsOn`        | string | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)     |
 
@@ -345,7 +346,7 @@ The audit uses `npm audit` for every package manager and requires an npm lockfil
 | ---------------- | ------ | --------------- | -------------------------------------------------------- |
 | `artifactName`   | string | `javascript`    | Artifact name containing the JavaScript files or scripts |
 | `rootDirectory`  | string | `.`             | Directory inside the downloaded artifact                 |
-| `nodeVersion`    | string | `20.x`          | Node.js version                                          |
+| `nodeVersion`    | string | `24.x`          | Node.js version                                          |
 | `packageManager` | string | `npm`           | Package manager command runner (pnpm                     | npm | yarn | bun) |
 | `commands`       | string | _required_      | Newline-separated commands to run                        |
 | `environment`    | string | `""`            | GitHub environment name                                  |
@@ -407,7 +408,8 @@ The audit uses `npm audit` for every package manager and requires an npm lockfil
 | `artifactName`   | string | `npm-packages`  | Artifact name containing npm packages               |
 | `scope`          | string | `""`            | npm package scope (defaults to @<repository owner>) |
 | `packageManager` | string | `pnpm`          | Package manager: pnpm, npm, yarn, or bun            |
-| `nodeVersion`    | string | `20.x`          | Node.js version                                     |
+| `prereleaseTag`  | string | `next`          | npm dist-tag for pre-release versions               |
+| `nodeVersion`    | string | `24.x`          | Node.js version                                     |
 | `environment`    | string | `""`            | GitHub environment name                             |
 | `runsOn`         | string | `ubuntu-latest` | Runner label (ubuntu-latest, self-hosted, ...)      |
 
@@ -428,7 +430,7 @@ The audit uses `npm audit` for every package manager and requires an npm lockfil
 | `artifactName`  | string  | `nuget-packages` | Artifact name containing NuGet packages              |
 | `skipDuplicate` | boolean | `true`           | Skip pushing duplicate packages                      |
 | `owner`         | string  | `""`             | GitHub Packages owner (defaults to repository owner) |
-| `dotnetVersion` | string  | `8.x`            | .NET SDK version                                     |
+| `dotnetVersion` | string  | `10.x`           | .NET SDK version                                     |
 | `environment`   | string  | `""`             | GitHub environment name                              |
 | `runsOn`        | string  | `ubuntu-latest`  | Runner label (ubuntu-latest, self-hosted, ...)       |
 

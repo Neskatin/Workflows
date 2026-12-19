@@ -156,7 +156,7 @@ jobs:
       artifactName: npm-packages_ci
       scope: "@neskatin"
       packageManager: pnpm
-      nodeVersion: 20.x
+      nodeVersion: ${{ needs.build_ci.outputs.nodeVersion }}
       environment: Pipeline Test
 
   # ============================================================
