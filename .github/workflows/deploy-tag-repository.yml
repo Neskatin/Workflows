@@ -38,7 +38,7 @@
 #       needs: [version, publish]
 #       permissions:
 #         contents: write
-#       uses: Neskatin/Workflows/.github/workflows/deploy-tag-repository.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/deploy-tag-repository.yml@<ref>
 #       with:
 #         tags: >-
 #           [

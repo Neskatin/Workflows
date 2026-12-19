@@ -41,7 +41,7 @@
 # Usage:
 #   jobs:
 #     version:
-#       uses: Neskatin/Workflows/.github/workflows/build-version.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/build-version.yml@<ref>
 #       with:
 #         rootDirectory: '.'
 #         # versionSource: semver
@@ -49,7 +49,7 @@
 #
 #     build:
 #       needs: version
-#       uses: Neskatin/Workflows/.github/workflows/build-dotnet.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/build-dotnet.yml@<ref>
 #       with:
 #         version: ${{ needs.version.outputs.json }}
 # =============================================================================

@@ -48,7 +48,7 @@
 #   jobs:
 #     build:
 #       needs: version
-#       uses: Neskatin/Workflows/.github/workflows/build-javascript.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/build-javascript.yml@<ref>
 #       with:
 #         rootDirectory: '.'
 #         packageManager: 'pnpm'

@@ -46,7 +46,7 @@
 #       permissions:
 #         contents: read
 #         packages: write
-#       uses: Neskatin/Workflows/.github/workflows/publish-docker-ghcr.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/publish-docker-ghcr.yml@<ref>
 #       with:
 #         images: >-
 #           [

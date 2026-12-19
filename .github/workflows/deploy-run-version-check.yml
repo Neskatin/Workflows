@@ -33,7 +33,7 @@
 #   jobs:
 #     check_version:
 #       needs: [version, deploy]
-#       uses: Neskatin/Workflows/.github/workflows/deploy-run-version-check.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-version-check.yml@<ref>
 #       with:
 #         expectedVersion: ${{ needs.version.outputs.VERSION_SEMVER }}
 #         versionUrl: 'https://my-app.example.com/api/version'

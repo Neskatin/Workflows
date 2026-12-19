@@ -27,7 +27,7 @@
 #   jobs:
 #     migrate:
 #       needs: build
-#       uses: Neskatin/Workflows/.github/workflows/deploy-run-dotnet.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-dotnet.yml@<ref>
 #       with:
 #         artifactName: 'dotnet_ci'
 #         projectName: 'MyConsoleApp'

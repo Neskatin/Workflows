@@ -40,7 +40,7 @@
 #       permissions:
 #         contents: read
 #         packages: write
-#       uses: Neskatin/Workflows/.github/workflows/publish-nuget-github.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/publish-nuget-github.yml@<ref>
 #       with:
 #         artifactName: 'nuget-packages_ci'
 #         skipDuplicate: true

@@ -43,7 +43,7 @@
 #   jobs:
 #     migrate:
 #       needs: build
-#       uses: Neskatin/Workflows/.github/workflows/deploy-run-efbundle.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-efbundle.yml@<ref>
 #       with:
 #         artifactName: 'efbundle_ci'
 #         environment: 'production'

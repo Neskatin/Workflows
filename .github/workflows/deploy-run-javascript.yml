@@ -34,7 +34,7 @@
 #   jobs:
 #     smoke:
 #       needs: build
-#       uses: Neskatin/Workflows/.github/workflows/deploy-run-javascript.yml@v2
+#       uses: Neskatin/Workflows/.github/workflows/deploy-run-javascript.yml@<ref>
 #       with:
 #         artifactName: 'load-tests'
 #         rootDirectory: '.'
