@@ -5,21 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased] - yyyy-mm-dd
+## [Unreleased]
 
-Here we write upgrading notes for brands. It's a team effort to make them as
-straightforward as possible.
+Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusable workflows.
+
+### Upgrading notes (breaking)
+
+- All workflows were replaced. The old `templates/` drafts are removed; reusable workflows now live in
+  `.github/workflows/` as `build-*.yml`, `publish-*.yml` and `deploy-*.yml`.
+- List/object parameters are JSON string inputs (`publishTargets`, `preBuildArtifacts`, `images`, `tags`, `version`).
+- The version object is passed as `version: ${{ needs.<version job>.outputs.json }}`.
+- `jobNameSuffix` is replaced by `artifactSuffix`; `dependsOn` by the caller's `needs`.
+- Publish jobs need `packages: write`, tagging needs `contents: write` granted by the caller.
+- npm packages must be scoped to the repository owner to be published to GitHub Packages.
 
 ### Added
 
-- [PROJECTNAME-XXXX](http://tickets.projectname.com/browse/PROJECTNAME-XXXX)
-  MINOR Ticket title goes here.
-- [PROJECTNAME-YYYY](http://tickets.projectname.com/browse/PROJECTNAME-YYYY)
-  PATCH Ticket title goes here.
+- `build-version.yml`, `build-dotnet.yml`, `build-javascript.yml`, `build-renovate.yml`.
+- `publish-nuget-github.yml` and `publish-npm-github.yml` (GitHub Packages), `publish-docker-ghcr.yml` (ghcr.io).
+- `deploy-tag-repository.yml`, `deploy-run-version-check.yml`, `deploy-run-dotnet.yml`,
+  `deploy-run-efbundle.yml` (optional `azure/login` via OIDC), `deploy-run-javascript.yml`.
+- `sample-dotnet.yml` and `sample-angular.yml` with the `sample/` projects.
+- `build-version.yml` `packageVersion` (`VERSION_PACKAGE`) version value for package versions and Docker version tags.
+- `publish-docker-ghcr.yml` `images[].archive` to select one image archive from an artifact with several images.
+- `publish-npm-github.yml` `prereleaseTag` input (default `next`): pre-release versions are no longer published as `latest`.
+- `build-dotnet.yml` `additionalDotnetVersions` input (JSON list) to install extra .NET SDKs for multi-targeting
+  while `global.json` keeps selecting the active SDK.
+- Local testing with act and actionlint (`Makefile`, `.actrc`, `scripts/setup-local.sh`, `scripts/act.sh`, `.secrets.example`).
+- `.github/pull_request_template.md`, `AGENTS.md` rules.
 
 ### Changed
 
+- Packages are published to GitHub Packages and Docker images to ghcr.io instead of Azure Artifacts.
+- Test results are uploaded as `test-results<suffix>` artifact and summarized in the job summary.
+- `runName` versions use `yyyyMMdd.<run_number>` (overridable via the `runName` input).
+- Publish targets that match no project now fail the build.
+- NuGet/npm package versions and Docker version tags use `packageVersion` instead of `core`, so GitVersion
+  branch builds publish pre-release versions (e.g. `1.2.3-feature.1`) instead of overwriting release `1.2.3`.
+- Default `dotnetVersion` is `10.x` (was `8.x`) and default `nodeVersion` is `24.x` (was `20.x`); .NET 8 and Node 20 are end of life.
+
+### Removed
+
+- Azure Artifacts promotion to feed views (no GitHub Packages equivalent).
+- Locking `NuGet.config`/`.npmrc` to an Azure Artifacts upstream feed on `main`.
+- Publishing `.snupkg` symbol packages (not supported by GitHub Packages).
+
 ### Fixed
+
+- `build-dotnet.yml` only requires `nuget-license` when `lint: true` and `reportgenerator` when `test: true`;
+  repositories without a local tool manifest can build with lint and tests disabled.
+- `deploy-run-efbundle.yml` no longer fails on a fresh database without `__EFMigrationsHistory`
+  (current migration is reported as `0`).
+- `publish-docker-ghcr.yml` fails with a list of archives instead of silently pushing only the last image when an
+  artifact contains several image archives.
+- Artifact download patterns work when several entries reference the same artifact.
+
+- `.tar.gz` Docker archives produced by the .NET container build are now loaded and pushed.
+- JavaScript builds with `npmAuditFailBuild: true` fail when `npm audit` cannot produce a vulnerability report.
 
 ## [1.0.0] - 2025-10-24
 

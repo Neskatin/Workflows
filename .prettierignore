@@ -1,0 +1,4 @@
+# Prettier also honours .gitignore (bin/, obj/, node_modules/, dist/, .act/, ...)
+**/package-lock.json
+**/pnpm-lock.yaml
+**/yarn.lock
