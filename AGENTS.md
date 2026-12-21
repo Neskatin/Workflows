@@ -21,6 +21,7 @@ The purpose of this project is to create reusable GitHub Actions workflows.
 - Inputs can only be `string`, `boolean`, or `number`; use JSON strings for lists/objects and parse them with `jq`.
 - Use `::error::`, `::warning::`, `::group::`, `$GITHUB_ENV`, `$GITHUB_OUTPUT`, `$GITHUB_PATH`, and `$GITHUB_STEP_SUMMARY`.
 - Update `README.md` (including the inputs reference), `CHANGELOG.md`, and the sample workflows when changing inputs, outputs, artifact names, or required consumer files.
+- Add `CHANGELOG.md` entries under the version `ci.yml` will tag on merge (latest `v*` tag + the `+semver` bump), never under an already released version.
 - Keep the sample workflows `workflow_dispatch`-only with `publish` defaulting to `false` unless the user explicitly asks otherwise.
 - Validate exact job, output, and artifact names with `rg` before wiring dependent jobs.
 

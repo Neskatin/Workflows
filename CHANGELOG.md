@@ -5,7 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased]
+## [1.0.1]
+
+### Upgrading notes (breaking)
+
+- When using .NET linting, rename the license configuration files in `rootDirectory`:
+  - `nuget-whitelist.json` → `nuget-allowed-types.json` (required)
+  - `nuget-file-mapping.json` → `nuget-file-mappings.json`
+  - `nuget-ignore.json` → `nuget-ignored-packages.json`
+  - `nuget-overwride.json` → `nuget-package-overrides.json`
+  - `nuget-url-mapping.json` → `nuget-url-mappings.json`
+
+### Added
+
+- `ci.yml`: tags every merge to `main` with the GitVersion version (`v<major>.<minor>.<patch>`),
+  configured by the root `GitVersion.yml` and `dotnet-tools.json`.
+
+### Changed
+
+- `.github/pull_request_template.md` version bump section defaults to `+semver: patch`.
+
+## [1.0.0]
 
 Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusable workflows.
 
