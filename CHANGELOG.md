@@ -34,6 +34,8 @@ Port of the Azure DevOps `SecureHive.Pipeline.Templates` to GitHub Actions reusa
   while `global.json` keeps selecting the active SDK.
 - Local testing with act and actionlint (`Makefile`, `.actrc`, `scripts/setup-local.sh`, `scripts/act.sh`, `.secrets.example`).
 - `.github/pull_request_template.md`, `AGENTS.md` rules.
+- `ci.yml`: tags every merge to `main` with the GitVersion version (`v<major>.<minor>.<patch>`),
+  configured by the root `GitVersion.yml` and `dotnet-tools.json`.
 
 ### Changed
 

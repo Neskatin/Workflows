@@ -22,6 +22,8 @@ All workflows support both GitHub-hosted Linux runners (`ubuntu-latest`) and sel
 
 End-to-end sample pipelines are included in [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) and [`sample-angular.yml`](.github/workflows/sample-angular.yml).
 
+Every merge to `main` runs [`ci.yml`](.github/workflows/ci.yml), which calculates the version with GitVersion ([`GitVersion.yml`](GitVersion.yml)) and tags the commit as `v<major>.<minor>.<patch>`. Bump the version with `+semver: major|minor|patch` in a commit message; without one, the patch version is incremented.
+
 ## Quick Start
 
 Reference reusable workflows with your chosen `<ref>` (tag, branch, or commit SHA):

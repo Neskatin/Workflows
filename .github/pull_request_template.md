@@ -18,7 +18,9 @@ Important details about the breaking change for reviewers to know. Do not add un
 
 ## Version Bump
 
-Add the version bump commit here if needed otherwise remove this section
+Update to the correct type of Version (major, minor, patch) or remove the block if no version bump is needed
+
++semver: patch
 
 ## Changes
 
