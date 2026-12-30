@@ -84,3 +84,24 @@ jobs:
         run: |
           set -euo pipefail
           make lint
+
+  # ----------------------------------------------------------
+  # Gate job for the branch ruleset ("PR Validation")
+  # ----------------------------------------------------------
+  validation:
+    name: PR Validation
+    needs: [format, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          FORMAT_RESULT: ${{ needs.format.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          set -euo pipefail
+
+          if [ "$FORMAT_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ]; then
+            echo "::error::PR validation failed (format=$FORMAT_RESULT, lint=$LINT_RESULT)."
+            exit 1
+          fi
