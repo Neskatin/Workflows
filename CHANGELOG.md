@@ -15,11 +15,23 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   - `npmAuditFailBuild` → `auditFailBuild`
   - `npmAuditLevel` → `auditLevel`
 
+### Added
+
+- `pr.yml`: checks formatting (oxfmt) and lints the workflows and scripts (actionlint + ShellCheck) on every pull request to `main`.
+- `make check`: formats and lints everything in one go.
+- `renovate.json5`: monthly Renovate pull requests for the used actions, dev tooling, and the tool versions pinned in `scripts/`.
+
 ### Changed
 
 - `build-javascript.yml`: the vulnerability audit uses the package manager's own command (`pnpm audit`,
   `yarn npm audit`, `bun audit`). `yarn` and `bun` fall back to `npm audit` when it returns no report.
 - `ci.yml`: a release is only tagged after approval in the `Workflows` environment.
+- Dev tooling uses pnpm instead of npm and oxfmt instead of Prettier.
+- `make lint` downloads a pinned ShellCheck version and also checks `scripts/*.sh`.
+
+### Removed
+
+- `sample-dotnet.yml`, `sample-angular.yml`, the `sample/` projects and the `make sample-*` targets.
 
 ### Fixed
 

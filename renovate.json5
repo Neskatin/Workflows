@@ -1,0 +1,86 @@
+// =============================================================================
+// Config: renovate.json5
+//
+// Purpose:
+//   Configures the Mend Renovate GitHub App to keep all pinned dependencies of
+//   this repository up to date via pull requests.
+//
+// Covers:
+//   - GitHub Actions in `.github/workflows/`
+//   - oxfmt and pnpm (`package.json` + `pnpm-lock.yaml`)
+//   - GitVersion (`dotnet-tools.json`)
+//   - act and actionlint (`scripts/setup-local.sh`)
+//   - ShellCheck incl. checksums (`scripts/install-shellcheck.sh`)
+//
+// Features:
+//   - Groups minor/patch updates into a single PR, one PR per major update
+//   - Runs monthly (first day of the month, before 04:00 UTC)
+//
+// Requirements:
+//   - Mend Renovate GitHub App installed for this repository
+//     (https://github.com/apps/renovate)
+//   - Dependabot alerts enabled for security PRs outside the schedule
+//
+// Notes:
+//   - The default .NET/Node.js versions of the workflow inputs are part of the
+//     public interface and are updated manually.
+// =============================================================================
+{
+  $schema: "https://docs.renovatebot.com/renovate-schema.json",
+
+  // Renovate defaults; npm releases must be a few days old before they are used
+  extends: ["config:recommended", "security:minimumReleaseAgeNpm"],
+
+  // Run monthly; security updates (vulnerabilityAlerts) ignore the schedule
+  timezone: "Etc/UTC",
+  schedule: ["* 0-3 1 * *"],
+
+  // Require manual merging for every Renovate PR
+  automerge: false,
+
+  // Labels applied to every Renovate PR
+  labels: ["dependencies", "renovate"],
+
+  // The PR body becomes the squash commit message, which GitVersion reads
+  prBodyNotes: ["### Version bump\n\n+semver: patch"],
+
+  // No hourly limit: the app may run only once within the monthly window
+  prConcurrentLimit: 5,
+  prHourlyLimit: 0,
+
+  // Tool versions pinned in scripts, marked with a `# renovate:` comment
+  customManagers: [
+    {
+      customType: "regex",
+      description: 'Versions in scripts, e.g. ACT_VERSION="${ACT_VERSION:-1.2.3}"',
+      managerFilePatterns: ["/^scripts/.+\\.sh$/"],
+      matchStrings: [
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\w+="\\$\\{\\w+:-(?<currentValue>[^}]+)\\}"',
+      ],
+      extractVersionTemplate: "^v?(?<version>.+)$",
+    },
+    {
+      customType: "regex",
+      description: "Versions with the SHA-256 of a GitHub release asset",
+      managerFilePatterns: ["/^scripts/.+\\.sh$/"],
+      matchStrings: [
+        "# renovate: datasource=(?<datasource>github-release-attachments) depName=(?<depName>\\S+)\\n\\s*VERSION=(?<currentValue>\\S+)\\n\\s*SHA256=(?<currentDigest>[a-f0-9]{64})",
+      ],
+    },
+  ],
+
+  // Major updates are not grouped, so each one gets its own PR
+  packageRules: [
+    {
+      description: "Group minor and patch updates",
+      matchPackageNames: ["*"],
+      matchUpdateTypes: ["minor", "patch"],
+      groupName: "minor-patch",
+    },
+  ],
+
+  // Create security PRs from GitHub Dependabot alerts
+  vulnerabilityAlerts: {
+    labels: ["dependencies", "security"],
+  },
+}

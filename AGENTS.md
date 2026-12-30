@@ -20,16 +20,14 @@ The purpose of this project is to create reusable GitHub Actions workflows.
 - Pass `${{ }}` values to scripts through `env:`, never inline them into the script body.
 - Inputs can only be `string`, `boolean`, or `number`; use JSON strings for lists/objects and parse them with `jq`.
 - Use `::error::`, `::warning::`, `::group::`, `$GITHUB_ENV`, `$GITHUB_OUTPUT`, `$GITHUB_PATH`, and `$GITHUB_STEP_SUMMARY`.
-- Update `README.md` (including the inputs reference), `CHANGELOG.md`, and the sample workflows when changing inputs, outputs, artifact names, or required consumer files.
+- Update `README.md` (including the inputs reference) and `CHANGELOG.md` when changing inputs, outputs, artifact names, or required consumer files.
 - Add `CHANGELOG.md` entries under the version `ci.yml` will tag on merge (latest `v*` tag + the `+semver` bump), never under an already released version.
-- Keep the sample workflows `workflow_dispatch`-only with `publish` defaulting to `false` unless the user explicitly asks otherwise.
 - Validate exact job, output, and artifact names with `rg` before wiring dependent jobs.
 
 Validation:
 
 ```bash
-make lint                 # actionlint (+ shellcheck when installed)
-make format-check         # Prettier (YAML, Markdown, JSON, ...); fix with `make format`
-make sample-dotnet-pr     # run the .NET sample locally with act
-make sample-angular-pr    # run the Angular sample locally with act
+make check                # format + lint in one go (changes files)
+make lint                 # actionlint + ShellCheck (downloaded on the first run)
+make format-check         # oxfmt (YAML, Markdown, JSON, ...); fix with `make format`
 ```

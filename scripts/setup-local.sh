@@ -11,11 +11,13 @@
 #
 # Usage:
 #   scripts/setup-local.sh            # install pinned versions
-#   ACT_VERSION=0.2.99 ACTIONLINT_VERSION=1.7.12 scripts/setup-local.sh
+#   ACT_VERSION=x.y.z ACTIONLINT_VERSION=x.y.z scripts/setup-local.sh
 # =============================================================================
 set -euo pipefail
 
+# renovate: datasource=github-releases depName=nektos/act
 ACT_VERSION="${ACT_VERSION:-0.2.99}"
+# renovate: datasource=github-releases depName=rhysd/actionlint
 ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -47,7 +49,7 @@ trap 'rm -rf "$TMP"' EXIT
 install_release() {
   local name="$1" version="$2" url="$3" sums_url="$4" file="$5"
 
-  if command -v "$name" >/dev/null 2>&1 && "$name" --version 2>/dev/null | grep -q "$version"; then
+  if command -v "$name" >/dev/null 2>&1 && grep -q "$version" <<<"$("$name" --version 2>/dev/null)"; then
     info "$name $version already installed ($(command -v "$name"))"
     return 0
   fi
@@ -109,4 +111,4 @@ if [ ! -f "$REPO_ROOT/.secrets" ]; then
   info "Created .secrets from .secrets.example (git-ignored)"
 fi
 
-info "Done. Try: make lint && make sample-dotnet-pr"
+info "Done. Try: make lint && make list"

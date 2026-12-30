@@ -1,0 +1,107 @@
+# =============================================================================
+# Workflow: pr.yml
+#
+# Purpose:
+#   Pull request validation of this repository. Runs the same `make` targets
+#   as on a developer machine.
+#
+# Features:
+#   - Formatting check of YAML, Markdown, JSON, ... with oxfmt
+#   - Workflow linting with actionlint
+#   - ShellCheck on all inline `run` scripts and `scripts/*.sh`
+#   - No tagging, publishing, or deployment
+#
+# Triggers:
+#   - PR: pull requests targeting `main`
+#   - Manual: workflow_dispatch
+#
+# Notes:
+#   - Fix formatting errors with `make format`.
+#   - The actionlint version is pinned in `scripts/setup-local.sh`, the
+#     ShellCheck version in `scripts/install-shellcheck.sh`.
+# =============================================================================
+
+name: PR Validation
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ----------------------------------------------------------
+  # Check formatting with oxfmt
+  # ----------------------------------------------------------
+  format:
+    name: "PR: Format"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: package.json
+          cache: pnpm
+
+      - name: Check formatting
+        run: |
+          set -euo pipefail
+
+          if ! make format-check; then
+            echo "::error::Formatting check failed. Run 'make format' and commit the changes."
+            exit 1
+          fi
+
+  # ----------------------------------------------------------
+  # Lint workflows and scripts with actionlint + ShellCheck
+  # ----------------------------------------------------------
+  lint:
+    name: "PR: Lint"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install actionlint
+        run: |
+          set -euo pipefail
+          make setup
+
+      - name: Lint workflows and scripts
+        run: |
+          set -euo pipefail
+          make lint
+
+  # ----------------------------------------------------------
+  # Gate job for the branch ruleset ("PR Validation")
+  # ----------------------------------------------------------
+  validation:
+    name: PR Validation
+    needs: [format, lint]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check job results
+        env:
+          FORMAT_RESULT: ${{ needs.format.result }}
+          LINT_RESULT: ${{ needs.lint.result }}
+        run: |
+          set -euo pipefail
+
+          if [ "$FORMAT_RESULT" != "success" ] || [ "$LINT_RESULT" != "success" ]; then
+            echo "::error::PR validation failed (format=$FORMAT_RESULT, lint=$LINT_RESULT)."
+            exit 1
+          fi

@@ -187,7 +187,7 @@ jobs:
           month=$((10#${BASH_REMATCH[2]}))
           day=$((10#${BASH_REMATCH[3]}))
           revision=$((10#${BASH_REMATCH[4]}))
-          if ! date -d "${year}-${month}-${day}" +%Y%m%d | grep -qx "${RUN_NAME:0:8}" || (( revision < 1 || revision > 65534 )); then
+          if [ "$(date -d "${year}-${month}-${day}" +%Y%m%d)" != "${RUN_NAME:0:8}" ] || (( revision < 1 || revision > 65534 )); then
             echo "::error::Run name has an invalid date or revision: $RUN_NAME"
             exit 1
           fi
