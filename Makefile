@@ -2,7 +2,8 @@
 # Local development helpers for the reusable GitHub Actions workflows.
 #
 #   make setup               Install act + actionlint, prepare container runtime
-#   make lint                Lint all workflows (actionlint + shellcheck if present)
+#   make check               Format and lint everything, run before a PR
+#   make lint                Lint workflows and scripts (actionlint + ShellCheck)
 #   make format              Format YAML/Markdown/JSON/... with oxfmt
 #   make format-check        Check formatting without changing files
 #   make list                List all jobs act can see
@@ -13,16 +14,21 @@ SHELL      := /usr/bin/env bash
 ACT        := scripts/act.sh
 ACTIONLINT ?= $(shell command -v actionlint 2>/dev/null || echo $(HOME)/.local/bin/actionlint)
 
-.PHONY: help setup lint format format-check list clean
+.PHONY: help setup check lint format format-check list clean
 
 help:
-	@sed -n '2,9p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,10p' Makefile | sed 's/^# \{0,1\}//'
 
 setup:
 	scripts/setup-local.sh
 
+check: format lint
+
 lint:
-	$(ACTIONLINT) -color
+	@shellcheck="$$(scripts/install-shellcheck.sh)" && \
+	$(ACTIONLINT) -color -shellcheck "$$shellcheck" && \
+	"$$shellcheck" scripts/*.sh && \
+	echo "Workflows and scripts checked, no problems"
 
 node_modules/.bin/oxfmt: package.json pnpm-lock.yaml pnpm-workspace.yaml
 	pnpm install --frozen-lockfile

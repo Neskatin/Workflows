@@ -1041,7 +1041,7 @@ jobs:
             fi
 
             mkdir -p "$STAGING"
-            cp -r "./$output_dir/." "$STAGING/"
+            cp -R "./$output_dir/." "$STAGING/"
             echo "Staged $output_dir for the spa artifact."
           }
 
@@ -1091,7 +1091,7 @@ jobs:
               exit 1
             fi
             echo "Copying build output from: ./$output_dir"
-            cp -r "./$output_dir" "$DOCKER_CONTEXT/app"
+            cp -R "./$output_dir" "$DOCKER_CONTEXT/app"
 
             if [ ! -f "./$dockerfile" ]; then
               echo "::error::Dockerfile not found at: ./$dockerfile"
@@ -1116,10 +1116,11 @@ jobs:
               TARGET_DIR="$DOCKER_CONTEXT/$(dirname "$file")"
               mkdir -p "$TARGET_DIR"
               echo "Copying additional file: ./$file → $TARGET_DIR/"
-              cp -r "./$file" "$TARGET_DIR/"
+              cp -R "./$file" "$TARGET_DIR/"
             done < <(jq -r '.additionalFiles // [] | .[]' <<<"$target")
 
             echo "Docker build context prepared:"
+            # shellcheck disable=SC2012 # human-readable log output only
             ls -lhR "$DOCKER_CONTEXT" | head -100
 
             local image_version="${SEMVER_SEMVER:-$BUILD_ID}"

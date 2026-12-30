@@ -270,11 +270,13 @@ jobs:
             fi
 
             if [ "${#ARCHIVES[@]}" -eq 0 ]; then
+              # shellcheck disable=SC2016 # the quotes are literal, the pattern is expanded
               echo "::error::No image archive${ARCHIVE_PATTERN:+ matching '$ARCHIVE_PATTERN'} found in artifact '$ARTIFACT_NAME'."
               ls -la "$ARTIFACT_DIR" || true
               exit 1
             fi
             if [ "${#ARCHIVES[@]}" -gt 1 ]; then
+              # shellcheck disable=SC2016 # the quotes are literal, the pattern is expanded
               echo "::error::Artifact '$ARTIFACT_NAME' contains ${#ARCHIVES[@]} image archives${ARCHIVE_PATTERN:+ matching '$ARCHIVE_PATTERN'}. Set 'archive' on the images entry for '$IMAGE_NAME' to one of:"
               printf '  %s\n' "${ARCHIVES[@]##*/}"
               exit 1

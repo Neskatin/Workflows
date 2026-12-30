@@ -20,6 +20,8 @@ All workflows support both GitHub-hosted Linux runners (`ubuntu-latest`) and sel
 | **Deploy**  | [`deploy-run-javascript.yml`](.github/workflows/deploy-run-javascript.yml)       | Download a JavaScript artifact and execute one or more commands (`node`, `npx`, `pnpm dlx`, `yarn dlx`, `bunx`)         |
 | **Deploy**  | [`deploy-run-version-check.yml`](.github/workflows/deploy-run-version-check.yml) | Poll an HTTP API or JSON file and verify the deployed version matches the expected version                              |
 
+Every pull request to `main` runs [`pr.yml`](.github/workflows/pr.yml), which checks the formatting (`make format-check`) and lints the workflows and scripts (`make lint`).
+
 Every merge to `main` runs [`ci.yml`](.github/workflows/ci.yml), which calculates the version with GitVersion ([`GitVersion.yml`](GitVersion.yml)) and, once approved in the `Workflows` environment, tags the commit as `v<major>.<minor>.<patch>`. Bump the version with `+semver: major|minor|patch` in a commit message; without one, the patch version is incremented.
 
 ## Quick Start
@@ -514,7 +516,10 @@ Workflows can be linted, formatted, and executed locally using [`actionlint`](ht
 # Install pinned act + actionlint into ~/.local/bin, check Docker/Podman, and create .secrets
 make setup
 
-# Lint all workflows (actionlint + shellcheck when installed)
+# Format and lint everything in one go, run this before a pull request
+make check
+
+# Lint workflows and scripts (actionlint + ShellCheck, downloaded on the first run)
 make lint
 
 # Check or apply oxfmt formatting (YAML, Markdown, JSON, ...)

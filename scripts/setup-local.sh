@@ -47,7 +47,7 @@ trap 'rm -rf "$TMP"' EXIT
 install_release() {
   local name="$1" version="$2" url="$3" sums_url="$4" file="$5"
 
-  if command -v "$name" >/dev/null 2>&1 && "$name" --version 2>/dev/null | grep -q "$version"; then
+  if command -v "$name" >/dev/null 2>&1 && grep -q "$version" <<<"$("$name" --version 2>/dev/null)"; then
     info "$name $version already installed ($(command -v "$name"))"
     return 0
   fi

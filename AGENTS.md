@@ -27,6 +27,7 @@ The purpose of this project is to create reusable GitHub Actions workflows.
 Validation:
 
 ```bash
-make lint                 # actionlint (+ shellcheck when installed)
+make check                # format + lint in one go (changes files)
+make lint                 # actionlint + ShellCheck (downloaded on the first run)
 make format-check         # oxfmt (YAML, Markdown, JSON, ...); fix with `make format`
 ```
