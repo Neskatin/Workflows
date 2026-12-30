@@ -12,6 +12,7 @@
 #
 # Features:
 #   - Installs dependencies via package.json packageManager when present, otherwise the selected package manager
+#   - Audits dependencies with the package manager's own audit command (npm audit as fallback)
 #   - Runs linting, license validation, and translation checks
 #   - Runs unit tests and uploads JUnit/coverage results
 #   - Downloads and copies optional pre-build artifacts
@@ -24,7 +25,7 @@
 #   - packageManager (pnpm | npm | yarn | bun)
 #   - lint
 #   - test
-#   - npmAuditEnabled / npmAuditMode / npmAuditFailBuild / npmAuditLevel
+#   - auditEnabled / auditMode / auditFailBuild / auditLevel
 #   - preBuildArtifacts (JSON list of { artifactName, sourcePath?, targetPath?, contents?, cleanTargetFolder?, overWrite? })
 #   - publishTargets (JSON list of { mode, outputPath?, packageName?, dockerfile?, imageName?, additionalFiles? })
 #   - publishArtifacts
@@ -99,27 +100,28 @@ on:
         type: boolean
         default: true
 
-      # Enable or disable npm audit after install
-      npmAuditEnabled:
-        description: "Enable npm vulnerability audit"
+      # Enable or disable the vulnerability audit after install.
+      # Uses the audit command of the package manager, with npm audit as fallback.
+      auditEnabled:
+        description: "Enable the package manager vulnerability audit"
         type: boolean
         default: true
 
       # Audit scope — 'direct' (direct dependencies only) or 'all' (including transitive)
-      npmAuditMode:
-        description: "npm audit mode: direct or all"
+      auditMode:
+        description: "Audit mode: direct or all"
         type: string
         default: "direct"
 
-      # Fail the build on qualifying findings or when npm audit cannot produce a report.
-      npmAuditFailBuild:
-        description: "Fail the build on qualifying npm audit findings or audit errors"
+      # Fail the build on qualifying findings or when the audit cannot produce a report.
+      auditFailBuild:
+        description: "Fail the build on qualifying audit findings or audit errors"
         type: boolean
         default: false
 
       # Minimum severity to report — 'low', 'moderate', 'high', or 'critical'
-      npmAuditLevel:
-        description: "Minimum npm audit severity"
+      auditLevel:
+        description: "Minimum audit severity"
         type: string
         default: "high"
 
@@ -227,8 +229,8 @@ jobs:
         id: cfg
         env:
           PACKAGE_MANAGER: ${{ inputs.packageManager }}
-          AUDIT_MODE: ${{ inputs.npmAuditMode }}
-          AUDIT_LEVEL: ${{ inputs.npmAuditLevel }}
+          AUDIT_MODE: ${{ inputs.auditMode }}
+          AUDIT_LEVEL: ${{ inputs.auditLevel }}
           PRE_BUILD_ARTIFACTS: ${{ inputs.preBuildArtifacts }}
           PUBLISH_TARGETS: ${{ inputs.publishTargets }}
           VERSION_JSON: ${{ inputs.version }}
@@ -244,12 +246,12 @@ jobs:
 
           case "$AUDIT_MODE" in
             direct|all) ;;
-            *) echo "::error::Invalid npmAuditMode '$AUDIT_MODE'. Supported values: direct, all."; error=1 ;;
+            *) echo "::error::Invalid auditMode '$AUDIT_MODE'. Supported values: direct, all."; error=1 ;;
           esac
 
           case "$AUDIT_LEVEL" in
             low|moderate|high|critical) ;;
-            *) echo "::error::Invalid npmAuditLevel '$AUDIT_LEVEL'. Supported values: low, moderate, high, critical."; error=1 ;;
+            *) echo "::error::Invalid auditLevel '$AUDIT_LEVEL'. Supported values: low, moderate, high, critical."; error=1 ;;
           esac
 
           prebuild="${PRE_BUILD_ARTIFACTS:-[]}"
@@ -661,9 +663,13 @@ jobs:
 
       # ------------------------------------------------------------
       # Authenticate GitHub Packages npm registries
-      # Adds an auth token line to every .npmrc that references
-      # npm.pkg.github.com. The token is read from NODE_AUTH_TOKEN,
-      # which is only provided to the steps that need it.
+      # Applies when an .npmrc references npm.pkg.github.com:
+      #   - pnpm: writes the auth token line to a user-level npmrc, because
+      #           pnpm 11 ignores environment variables for tokens in the
+      #           project .npmrc. Existing user-level settings are kept.
+      #   - others: adds the auth token line to the project .npmrc.
+      # The token is read from NODE_AUTH_TOKEN, which is only provided to
+      # the steps that need it, and is never written to disk.
       # ------------------------------------------------------------
       - name: Authenticate GitHub Packages npm registries
         working-directory: ${{ inputs.rootDirectory }}
@@ -673,16 +679,33 @@ jobs:
           FOUND=0
           while IFS= read -r -d '' rcFile; do
             if grep -q "npm.pkg.github.com" "$rcFile"; then
-              if ! grep -q "//npm.pkg.github.com/:_authToken" "$rcFile"; then
+              if [ "$PKG_MANAGER" != "pnpm" ] && ! grep -q "//npm.pkg.github.com/:_authToken" "$rcFile"; then
+                # shellcheck disable=SC2016 # the token placeholder is resolved by the package manager
                 printf '\n//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' >> "$rcFile"
               fi
-              echo "Authenticated GitHub Packages registry in: $rcFile"
+              echo "GitHub Packages registry referenced in: $rcFile"
               FOUND=$((FOUND + 1))
             fi
           done < <(find . -name ".npmrc" -type f -not -path "*/node_modules/*" -print0)
 
           if [ "$FOUND" -eq 0 ]; then
             echo "No .npmrc referencing npm.pkg.github.com found."
+          elif [ "$PKG_MANAGER" = "pnpm" ]; then
+            NPMRC="$RUNNER_TEMP/.npmrc"
+            USER_NPMRC="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+
+            if [ "$USER_NPMRC" != "$NPMRC" ]; then
+              (umask 077; : > "$NPMRC")
+              # Keep existing user-level settings (e.g. on self-hosted runners)
+              if [ -f "$USER_NPMRC" ]; then
+                cat "$USER_NPMRC" >> "$NPMRC"
+              fi
+            fi
+
+            # shellcheck disable=SC2016 # the token placeholder is resolved by pnpm at runtime
+            printf '\n//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' >> "$NPMRC"
+            echo "NPM_CONFIG_USERCONFIG=$NPMRC" >> "$GITHUB_ENV"
+            echo "Authenticated GitHub Packages registry in: $NPMRC"
           fi
 
       # ------------------------------------------------------------
@@ -709,33 +732,128 @@ jobs:
           esac
 
       # ------------------------------------------------------------
-      # NPM Vulnerability Audit (Only if Audit Enabled)
-      # Runs npm audit and filters results based on mode:
+      # Vulnerability Audit (Only if Audit Enabled)
+      # Runs the audit command of the resolved package manager:
+      #   - pnpm: pnpm audit
+      #   - npm:  npm audit
+      #   - yarn: yarn npm audit (yarn 1: yarn audit)
+      #   - bun:  bun audit
+      # Falls back to npm audit when yarn or bun returns no report, e.g.
+      # because the version has no audit command. Reports are converted to
+      # the npm format and filtered based on mode:
       #   - direct: only fails on vulnerabilities in packages listed
-      #             in package.json (uses isDirect field from JSON output)
+      #             in package.json
       #   - all:    fails on any vulnerability including transitive
       # ------------------------------------------------------------
-      - name: Run npm vulnerability audit
-        if: inputs.npmAuditEnabled
+      - name: Run vulnerability audit
+        if: inputs.auditEnabled
         working-directory: ${{ inputs.rootDirectory }}
         env:
-          AUDIT_MODE: ${{ inputs.npmAuditMode }}
-          AUDIT_LEVEL: ${{ inputs.npmAuditLevel }}
-          AUDIT_FAIL_BUILD: ${{ inputs.npmAuditFailBuild }}
+          AUDIT_MODE: ${{ inputs.auditMode }}
+          AUDIT_LEVEL: ${{ inputs.auditLevel }}
+          AUDIT_FAIL_BUILD: ${{ inputs.auditFailBuild }}
           NODE_AUTH_TOKEN: ${{ secrets.packagesToken || github.token }}
         run: |
           set -euo pipefail
 
           echo "Running vulnerability audit (mode: $AUDIT_MODE, level: $AUDIT_LEVEL, failBuild: $AUDIT_FAIL_BUILD)"
 
-          # npm also returns a nonzero exit code for findings. Evaluate the JSON
-          # so the workflow can apply its own scope and severity rules.
-          AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
+          # Converts a list of { name, severity, direct } findings to the npm report
+          # format: one entry per package with its highest severity. Direct and
+          # transitive findings stay separate, as both can affect the same package.
+          # shellcheck disable=SC2016 # jq program
+          JQ_REPORT='
+            def rank: . as $s | ["low","moderate","high","critical"] | index($s) // -1;
+            def report:
+              { vulnerabilities:
+                  ( group_by([.name, .direct])
+                    | map(max_by(.severity | rank)
+                        | { key: "\(.name) (\(if .direct then "direct" else "transitive" end))",
+                            value: { severity, isDirect: .direct } })
+                    | from_entries ) };
+            # Paths look like ".>a>b" (pnpm) or "a>b" (yarn); $depth is the length of a direct path
+            def advisory($depth):
+              { name: .module_name, severity,
+                direct: any(.findings[].paths[]; split(">") | length <= $depth) };
+          '
+
+          # Lists the dependency names of every package.json (workspaces included)
+          direct_names() {
+            find . -name "package.json" -type f -not -path "*/node_modules/*" -exec cat {} + \
+              | jq -s '[.[] | (.dependencies, .devDependencies, .optionalDependencies) | objects | keys[]] | unique'
+          }
+
+          # Audit commands also return a nonzero exit code for findings. Evaluate the
+          # JSON so the workflow can apply its own scope and severity rules.
+          AUDIT_COMMAND="$PKG_MANAGER audit"
+          AUDIT_EXIT=0
+          case "$PKG_MANAGER" in
+            pnpm)
+              # pnpm lists at most 100 paths per finding, so the direct path can be
+              # missing; look the name up in package.json when the limit is reached
+              DIRECT_NAMES=$(direct_names)
+              RAW_JSON=$(pnpm audit --json 2>/dev/null || true)
+              AUDIT_JSON=$(jq -s --argjson names "$DIRECT_NAMES" "$JQ_REPORT"'
+                if length == 1 and (.[0].advisories | type) == "object"
+                then [.[0].advisories[]
+                      | any(.findings[]; .paths | length >= 100) as $capped
+                      | advisory(2)
+                      | .direct = (.direct or ($capped and (.name as $name | $names | index($name) != null)))] | report
+                else .[0] end' <<<"$RAW_JSON" 2>/dev/null || true)
+              ;;
+            yarn)
+              if [[ "$(yarn --version)" == 1.* ]]; then
+                RAW_JSON=$(yarn audit --json 2>/dev/null || true)
+              else
+                AUDIT_COMMAND="yarn npm audit"
+                RAW_JSON=$(yarn npm audit --all --recursive --json 2>/dev/null) || AUDIT_EXIT=$?
+              fi
+              # yarn 1 prints events, yarn 2/3 one report, and yarn 4 one line per
+              # finding (nothing when clean). Deprecations have no numeric ID.
+              AUDIT_JSON=$(jq -s --argjson exit "$AUDIT_EXIT" "$JQ_REPORT"'
+                if any(.[]; .type? == "auditSummary")
+                then [.[] | select(.type == "auditAdvisory") | .data
+                      | (.resolution.path | split(">") | length <= 1) as $direct
+                      | .advisory | { name: .module_name, severity, direct: $direct }] | report
+                elif length == 1 and (.[0].advisories | type) == "object"
+                then [.[0].advisories[] | advisory(1)] | report
+                elif (length == 0 and $exit == 0) or (length > 0 and all(.[]; .children.Severity? != null))
+                then [.[] | select(.children.ID | type == "number")
+                      | { name: .value, severity: .children.Severity,
+                          direct: any(.children.Dependents[]; contains("@workspace:")) }] | report
+                else .[0] end' <<<"$RAW_JSON" 2>/dev/null || true)
+              ;;
+            bun)
+              # The bun report has no dependency paths; look the names up in package.json
+              DIRECT_NAMES=$(direct_names)
+              RAW_JSON=$(bun audit --json 2>/dev/null || true)
+              AUDIT_JSON=$(jq -s --argjson names "$DIRECT_NAMES" "$JQ_REPORT"'
+                if length == 1 and (.[0] | type == "object" and all(.[]; type == "array"))
+                then [.[0] | to_entries[] | .key as $name | .value[]
+                      | { name: $name, severity, direct: ($names | index($name) != null) }] | report
+                else .[0] end' <<<"$RAW_JSON" 2>/dev/null || true)
+              ;;
+            *)
+              AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
+              ;;
+          esac
+
+          case "$PKG_MANAGER" in
+            yarn|bun)
+              if ! jq -e '.vulnerabilities | type == "object"' <<<"$AUDIT_JSON" >/dev/null 2>&1; then
+                echo "::warning::$AUDIT_COMMAND did not return vulnerability data. Falling back to npm audit."
+                AUDIT_COMMAND="npm audit"
+                AUDIT_JSON=$(npm audit --json 2>/dev/null || true)
+              fi
+              ;;
+          esac
+
+          echo "Audit report created by: $AUDIT_COMMAND"
 
           if ! jq -es 'length == 1 and (.[0] | .error == null and (.vulnerabilities | type == "object"))' \
             <<<"$AUDIT_JSON" >/dev/null 2>&1; then
             AUDIT_ERROR=$(jq -c 'objects | .error.code // empty' <<<"$AUDIT_JSON" 2>/dev/null || true)
-            MESSAGE="npm audit did not return vulnerability data. Check that an npm lockfile exists and the registry is reachable."
+            MESSAGE="$AUDIT_COMMAND did not return vulnerability data. Check that its lockfile exists and the registry is reachable."
             if [ -n "$AUDIT_ERROR" ]; then
               MESSAGE+=" Error code: $AUDIT_ERROR."
             fi
@@ -793,7 +911,7 @@ jobs:
               echo "::error::$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL'. Failing the build."
               exit 1
             else
-              echo "::warning::$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL', but npmAuditFailBuild is disabled."
+              echo "::warning::$FAIL_COUNT vulnerability/vulnerabilities found at level '$AUDIT_LEVEL', but auditFailBuild is disabled."
             fi
           else
             echo "Vulnerability audit passed — no issues found at level '$AUDIT_LEVEL'."

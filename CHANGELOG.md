@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [1.0.2]
+
+### Upgrading notes (breaking)
+
+- `build-javascript.yml`: rename the audit inputs, as they apply to every package manager:
+  - `npmAuditEnabled` → `auditEnabled`
+  - `npmAuditMode` → `auditMode`
+  - `npmAuditFailBuild` → `auditFailBuild`
+  - `npmAuditLevel` → `auditLevel`
+
+### Changed
+
+- `build-javascript.yml`: the vulnerability audit uses the package manager's own command (`pnpm audit`,
+  `yarn npm audit`, `bun audit`). `yarn` and `bun` fall back to `npm audit` when it returns no report.
+
+### Fixed
+
+- `build-javascript.yml`: private GitHub Packages can be installed with pnpm 11; the token line is written to a
+  user-level npmrc instead of the project `.npmrc`.
+- `build-javascript.yml`: pnpm projects are audited instead of failing on the missing `package-lock.json`.
+
 ## [1.0.1]
 
 ### Upgrading notes (breaking)
