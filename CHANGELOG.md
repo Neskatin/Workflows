@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 - `pr.yml`: checks formatting (oxfmt) and lints the workflows and scripts (actionlint + ShellCheck) on every pull request to `main`.
 - `make check`: formats and lints everything in one go.
+- `renovate.json5`: monthly Renovate pull requests for the used actions, dev tooling, and the tool versions pinned in `scripts/`.
 
 ### Changed
 

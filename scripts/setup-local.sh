@@ -11,11 +11,13 @@
 #
 # Usage:
 #   scripts/setup-local.sh            # install pinned versions
-#   ACT_VERSION=0.2.99 ACTIONLINT_VERSION=1.7.12 scripts/setup-local.sh
+#   ACT_VERSION=x.y.z ACTIONLINT_VERSION=x.y.z scripts/setup-local.sh
 # =============================================================================
 set -euo pipefail
 
+# renovate: datasource=github-releases depName=nektos/act
 ACT_VERSION="${ACT_VERSION:-0.2.99}"
+# renovate: datasource=github-releases depName=rhysd/actionlint
 ACTIONLINT_VERSION="${ACTIONLINT_VERSION:-1.7.12}"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

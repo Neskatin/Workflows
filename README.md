@@ -533,6 +533,10 @@ Run a workflow locally with [`scripts/act.sh`](scripts/act.sh), e.g. `scripts/ac
 
 For publish runs or private GitHub Packages access, [`scripts/act.sh`](scripts/act.sh) loads `.secrets` (copied from [`.secrets.example`](.secrets.example)) and automatically falls back to `gh auth token` when `GITHUB_TOKEN` is not set.
 
+### Dependency Updates
+
+[Renovate](https://docs.renovatebot.com/) opens dependency pull requests monthly, configured in [`renovate.json5`](renovate.json5). It covers the used actions, the dev tooling, and the tool versions pinned in `scripts/`. A new version pinned in a script needs a `# renovate:` comment like the existing ones.
+
 ## Contributing & Changelog
 
 - See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and our Code of Conduct.
