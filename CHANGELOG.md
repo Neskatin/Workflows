@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - `build-javascript.yml`: the vulnerability audit uses the package manager's own command (`pnpm audit`,
   `yarn npm audit`, `bun audit`). `yarn` and `bun` fall back to `npm audit` when it returns no report.
 - `ci.yml`: a release is only tagged after approval in the `Workflows` environment.
+- Dev tooling uses pnpm instead of npm and oxfmt instead of Prettier.
+
+### Removed
+
+- `sample-dotnet.yml`, `sample-angular.yml`, the `sample/` projects and the `make sample-*` targets.
 
 ### Fixed
 

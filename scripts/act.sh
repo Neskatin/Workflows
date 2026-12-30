@@ -8,8 +8,8 @@
 #   - Supplies GITHUB_TOKEN from `gh auth token` when not set in `.secrets`
 #
 # Usage:
-#   scripts/act.sh workflow_dispatch -W .github/workflows/sample-dotnet.yml \
-#     --input prValidation=true --input ciBuild=false
+#   scripts/act.sh workflow_call -W .github/workflows/build-version.yml \
+#     --input versionSource=runName
 #   scripts/act.sh -l                                  # list jobs
 # =============================================================================
 set -euo pipefail

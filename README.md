@@ -20,8 +20,6 @@ All workflows support both GitHub-hosted Linux runners (`ubuntu-latest`) and sel
 | **Deploy**  | [`deploy-run-javascript.yml`](.github/workflows/deploy-run-javascript.yml)       | Download a JavaScript artifact and execute one or more commands (`node`, `npx`, `pnpm dlx`, `yarn dlx`, `bunx`)         |
 | **Deploy**  | [`deploy-run-version-check.yml`](.github/workflows/deploy-run-version-check.yml) | Poll an HTTP API or JSON file and verify the deployed version matches the expected version                              |
 
-End-to-end sample pipelines are included in [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) and [`sample-angular.yml`](.github/workflows/sample-angular.yml).
-
 Every merge to `main` runs [`ci.yml`](.github/workflows/ci.yml), which calculates the version with GitVersion ([`GitVersion.yml`](GitVersion.yml)) and, once approved in the `Workflows` environment, tags the commit as `v<major>.<minor>.<patch>`. Bump the version with `+semver: major|minor|patch` in a commit message; without one, the patch version is incremented.
 
 ## Quick Start
@@ -508,18 +506,9 @@ Polls an HTTP endpoint or JSON file URL and verifies that the deployed applicati
 
 ---
 
-## Sample Projects & Workflows
-
-This repository includes two runnable sample projects under [`sample/`](sample/) wired to manual (`workflow_dispatch`) sample workflows:
-
-- [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) → [`sample/dotnet/`](sample/dotnet/) (.NET API, NuGet library, and xUnit/MTP test project)
-- [`sample-angular.yml`](.github/workflows/sample-angular.yml) → [`sample/angular/`](sample/angular/) (Angular app, publishable library, i18n check, and Vitest tests)
-
-Both sample workflows accept three boolean inputs: `prValidation` (default `true`), `ciBuild` (default `true`), and `publish` (default `false`).
-
 ## Local Development & Testing
 
-Workflows can be linted, formatted, and executed locally using [`actionlint`](https://github.com/rhysd/actionlint), Prettier, and [`act`](https://github.com/nektos/act) (Docker or Podman).
+Workflows can be linted, formatted, and executed locally using [`actionlint`](https://github.com/rhysd/actionlint), [`oxfmt`](https://oxc.rs/docs/guide/usage/formatter), and [`act`](https://github.com/nektos/act) (Docker or Podman).
 
 ```bash
 # Install pinned act + actionlint into ~/.local/bin, check Docker/Podman, and create .secrets
@@ -528,18 +517,14 @@ make setup
 # Lint all workflows (actionlint + shellcheck when installed)
 make lint
 
-# Check or apply Prettier formatting (YAML, Markdown, JSON, ...)
+# Check or apply oxfmt formatting (YAML, Markdown, JSON, ...)
 make format-check
 make format
-
-# Run sample workflows locally with act
-make sample-dotnet-pr       # .NET PR validation only
-make sample-dotnet          # .NET PR validation + CI build
-make sample-angular-pr      # Angular PR validation only
-make sample-angular         # Angular PR validation + CI build
 ```
 
-Additional targets: `make list` (list jobs seen by `act`), `make sample-dotnet-publish`, `make sample-angular-publish`, and `make clean` (remove `.act/` artifacts and cache). Pass extra `act` flags via `ACT_ARGS`, e.g. `make sample-dotnet ACT_ARGS="-j build_pr --verbose"`.
+Additional targets: `make list` (list jobs seen by `act`) and `make clean` (remove `.act/` artifacts and cache). Formatting requires [pnpm](https://pnpm.io/); `make` installs the dependencies automatically.
+
+Run a workflow locally with [`scripts/act.sh`](scripts/act.sh), e.g. `scripts/act.sh workflow_call -W .github/workflows/build-version.yml --input versionSource=runName`.
 
 For publish runs or private GitHub Packages access, [`scripts/act.sh`](scripts/act.sh) loads `.secrets` (copied from [`.secrets.example`](.secrets.example)) and automatically falls back to `gh auth token` when `GITHUB_TOKEN` is not set.
 

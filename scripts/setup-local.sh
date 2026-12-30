@@ -109,4 +109,4 @@ if [ ! -f "$REPO_ROOT/.secrets" ]; then
   info "Created .secrets from .secrets.example (git-ignored)"
 fi
 
-info "Done. Try: make lint && make sample-dotnet-pr"
+info "Done. Try: make lint && make list"
