@@ -22,7 +22,7 @@ All workflows support both GitHub-hosted Linux runners (`ubuntu-latest`) and sel
 
 End-to-end sample pipelines are included in [`sample-dotnet.yml`](.github/workflows/sample-dotnet.yml) and [`sample-angular.yml`](.github/workflows/sample-angular.yml).
 
-Every merge to `main` runs [`ci.yml`](.github/workflows/ci.yml), which calculates the version with GitVersion ([`GitVersion.yml`](GitVersion.yml)) and tags the commit as `v<major>.<minor>.<patch>`. Bump the version with `+semver: major|minor|patch` in a commit message; without one, the patch version is incremented.
+Every merge to `main` runs [`ci.yml`](.github/workflows/ci.yml), which calculates the version with GitVersion ([`GitVersion.yml`](GitVersion.yml)) and, once approved in the `Workflows` environment, tags the commit as `v<major>.<minor>.<patch>`. Bump the version with `+semver: major|minor|patch` in a commit message; without one, the patch version is incremented.
 
 ## Quick Start
 
@@ -183,7 +183,7 @@ jobs:
   - `build` (always required)
   - `license`, `lint`, and `i18n` (required when `lint: true`)
   - `test` (required when `test: true`; JUnit files matching `junit*.xml` are summarized in the job summary and uploaded together with `coverage/**`)
-- Optional `.npmrc`: registries referencing `npm.pkg.github.com` are authenticated automatically via `NODE_AUTH_TOKEN`.
+- Optional `.npmrc`: registries referencing `npm.pkg.github.com` are authenticated automatically via `NODE_AUTH_TOKEN` (for `pnpm` through a user-level npmrc, as pnpm 11 ignores environment variables for tokens in the project `.npmrc`).
 - Automatic version stamping (when `publishTargets` is non-empty and `version` is supplied):
   - `package.json` `"version"` fields updated to `version.packageVersion`
   - `version.json` files updated with a `Version` object
@@ -287,7 +287,7 @@ Shared by `build-dotnet.yml` and `build-javascript.yml`. Each entry downloads an
 
 ### `build-javascript.yml`
 
-Installs dependencies with a frozen lockfile, runs `npm audit`, license/lint/i18n checks, builds, runs unit tests, stamps versions, and packages JavaScript/TypeScript projects.
+Installs dependencies with a frozen lockfile, runs the package manager's audit (`pnpm audit`, `npm audit`, `yarn npm audit`, or `bun audit`; `yarn` and `bun` fall back to `npm audit`), license/lint/i18n checks, builds, runs unit tests, stamps versions, and packages JavaScript/TypeScript projects.
 
 #### Inputs
 
@@ -297,10 +297,10 @@ Installs dependencies with a frozen lockfile, runs `npm audit`, license/lint/i18
 | `packageManager`    | `string`  | `"pnpm"`          | Package manager: `pnpm`, `npm`, `yarn`, or `bun` (ignored if `package.json` defines `packageManager`)                               |
 | `lint`              | `boolean` | `true`            | Run `license`, `lint`, and `i18n` scripts                                                                                           |
 | `test`              | `boolean` | `true`            | Run `test` script, summarize JUnit XML, and upload `test-results<suffix>`                                                           |
-| `npmAuditEnabled`   | `boolean` | `true`            | Run `npm audit` after install                                                                                                       |
-| `npmAuditMode`      | `string`  | `"direct"`        | Audit scope: `direct` or `all`                                                                                                      |
-| `npmAuditFailBuild` | `boolean` | `false`           | Fail the build on qualifying vulnerabilities or when `npm audit` cannot produce a report                                            |
-| `npmAuditLevel`     | `string`  | `"high"`          | Minimum audit severity: `low`, `moderate`, `high`, or `critical`                                                                    |
+| `auditEnabled`      | `boolean` | `true`            | Run the package manager's audit after install                                                                                       |
+| `auditMode`         | `string`  | `"direct"`        | Audit scope: `direct` or `all`                                                                                                      |
+| `auditFailBuild`    | `boolean` | `false`           | Fail the build on qualifying vulnerabilities or when the audit cannot produce a report                                              |
+| `auditLevel`        | `string`  | `"high"`          | Minimum audit severity: `low`, `moderate`, `high`, or `critical`                                                                    |
 | `preBuildArtifacts` | `string`  | `"[]"`            | JSON array of artifacts to download and copy before building (same schema as `build-dotnet.yml`)                                    |
 | `publishTargets`    | `string`  | `"[]"`            | JSON array of publish target definitions (see below)                                                                                |
 | `publishArtifacts`  | `boolean` | `true`            | Upload publish target outputs as workflow artifacts                                                                                 |

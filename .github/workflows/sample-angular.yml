@@ -82,10 +82,10 @@ jobs:
       packageManager: pnpm
       lint: true
       test: true
-      npmAuditEnabled: true
-      npmAuditMode: direct
-      npmAuditFailBuild: false
-      npmAuditLevel: high
+      auditEnabled: true
+      auditMode: direct
+      auditFailBuild: false
+      auditLevel: high
       # For nightly audits without packaging, use publishTargets: '[]' and omit version.
       publishTargets: >-
         [
@@ -124,10 +124,10 @@ jobs:
       packageManager: pnpm
       lint: false
       test: false
-      npmAuditEnabled: true
-      npmAuditMode: direct
-      npmAuditFailBuild: false
-      npmAuditLevel: high
+      auditEnabled: true
+      auditMode: direct
+      auditFailBuild: false
+      auditLevel: high
       publishTargets: >-
         [
           {"mode": "standard", "outputPath": "dist/sample-app"},
